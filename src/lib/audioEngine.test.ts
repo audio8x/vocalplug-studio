@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { detectKeyFromSamples, encodeWavBlob, midiToNoteName, snapMidiToScale } from './audioEngine';
+import {
+  detectKeyFromSamples,
+  encodeWavBlob,
+  midiToNoteName,
+  snapMidiToScale,
+  synthesizeBeatLoop,
+} from './audioEngine';
 import { BUILTIN_VOCAL_PRESETS, MUSICAL_KEYS } from './audioPresets';
 
 describe('VocalPlug DSP & Presets', () => {
@@ -40,5 +46,13 @@ describe('VocalPlug DSP & Presets', () => {
     expect(String.fromCharCode(...buf.slice(0, 4))).toBe('RIFF');
     expect(String.fromCharCode(...buf.slice(8, 12))).toBe('WAVE');
     expect(wav24.size).toBe(44 + 441 * 2 * 3);
+  });
+
+  it('synthesizes a 4-bar 808 trap groove matched to BPM and musical key', () => {
+    const loop = synthesizeBeatLoop(140, 'F', 'minor', 22050);
+    expect(loop.durationSec).toBeCloseTo((16 * 60) / 140, 2);
+    expect(loop.peaks).toHaveLength(160);
+    expect(loop.wavBlob.type).toBe('audio/wav');
+    expect(loop.wavBlob.size).toBeGreaterThan(44);
   });
 });

@@ -62,8 +62,19 @@ export async function hashPassword(password: string, saltHex?: string): Promise<
   return { hash: toHex(new Uint8Array(bits)), salt: toHex(saltBytes) };
 }
 
+export function uuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 export function uid(prefix = 'id'): string {
-  return `${prefix}_${crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now()}`;
+  return `${prefix}_${uuid()}`;
 }
 
 export function formatRelativeTime(iso: string): string {

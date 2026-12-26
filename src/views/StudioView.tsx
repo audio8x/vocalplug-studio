@@ -1,15 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Copy, Download, History, MessageSquare, Play, Plus, Save, Square, Trash2, Upload, UserPlus, Users,
+  Copy, Download, History, MessageSquare, Play, Plus, Radio, Save, Sparkles, Square, Trash2, Upload, UserPlus, Users,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
   computeWaveformPeaks, detectBPMFromBuffer, detectKeyFromSamples,
-  StudioAudioEngine, type PitchTelemetry,
+  StudioAudioEngine, synthesizeBeatLoop, type PitchTelemetry,
 } from '../lib/audioEngine';
 import { MUSICAL_KEYS } from '../lib/audioPresets';
-import { getBlob, putBlob, uid } from '../lib/localDb';
-import { validateAudioFile } from '../lib/supabase';
+import { getBlob, uuid } from '../lib/localDb';
+import { uploadMediaAsset, validateAudioFile } from '../lib/supabase';
 import type { ScaleMode, StudioProject, StudioTrack } from '../types/models';
 
 const engine = new StudioAudioEngine();
@@ -61,8 +61,9 @@ const WaveformCanvas: React.FC<{ peaks: number[]; color: string; trimStart: numb
 export const StudioView: React.FC = () => {
   const {
     user, data, allPresets, activeProjectId, setActiveProjectId,
-    upsertProject, deleteProject, duplicateProject, inviteCollaborator,
-    respondInvite, publishSong, saveCustomPreset, toast, setMainTab, setExploreTab,
+    upsertProject, deleteProject, removeTrackFromProject, duplicateProject,
+    inviteCollaborator, respondInvite, addProjectComment, addProjectVersion,
+    publishSong, saveCustomPreset, toast, setMainTab, setExploreTab, mode, realtimeConnected,
   } = useApp();
 
   const myProjects = data.projects.filter(
@@ -86,21 +87,38 @@ export const StudioView: React.FC = () => {
   const [newPresetName, setNewPresetName] = useState('');
   const fileRef = useRef<HTMLInputElement | null>(null);
 
-  // Hydrate real audio blobs from IndexedDB into StudioAudioEngine whenever project changes
+  // Hydrate audio buffers from IndexedDB OR Supabase Storage remoteUrl
   useEffect(() => {
     if (!project) return;
     if (activeProjectId !== project.id) setActiveProjectId(project.id);
+    let alive = true;
     project.tracks.forEach(async (t) => {
-      if (!t.mediaKey || engine.getTrackBuffer(t.id)) return;
-      const blob = await getBlob(t.mediaKey);
-      if (blob) {
+      if (engine.getTrackBuffer(t.id)) return;
+      let blob: Blob | undefined;
+      if (t.mediaKey) blob = await getBlob(t.mediaKey);
+      if (!blob && t.remoteUrl) {
+        try {
+          const res = await fetch(t.remoteUrl);
+          if (res.ok) blob = await res.blob();
+        } catch { /* ignore network failure */ }
+      }
+      if (blob && alive) {
         try {
           const buf = await engine.decodeBlob(blob);
           engine.setTrackBuffer(t.id, buf);
-        } catch { /* ignore */ }
+          if (t.peaks.length === 0) {
+            const peaks = computeWaveformPeaks(buf, 160);
+            upsertProject({
+              ...project,
+              tracks: project.tracks.map((x) => (x.id === t.id ? { ...x, peaks, durationSec: buf.duration } : x)),
+            });
+          }
+        } catch { /* ignore decode failure */ }
       }
     });
-  }, [project, activeProjectId, setActiveProjectId]);
+    return () => { alive = false; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project?.id, project?.tracks.length]);
 
   useEffect(() => {
     engine.onPitch = (p) => setPitch(p);
@@ -120,8 +138,9 @@ export const StudioView: React.FC = () => {
   if (!user) return null;
 
   const createNewProject = () => {
+    const now = new Date().toISOString();
     const p: StudioProject = {
-      id: uid('proj'), ownerId: user.id, ownerUsername: user.username,
+      id: uuid(), ownerId: user.id, ownerUsername: user.username,
       title: `Session ${myProjects.length + 1}`, bpm: 140, musicalKey: 'F', musicalScale: 'minor',
       autotuneEnabled: true, autotuneStrength: 85, autotuneRetuneMs: 12,
       formantBias: 0, gateThresholdDb: -46, activePresetId: allPresets[2]?.id || allPresets[0].id,
@@ -129,13 +148,13 @@ export const StudioView: React.FC = () => {
       isPublic: false, isOpenVerse: false,
       tracks: [
         {
-          id: uid('trk'), name: 'Lead Vocal', kind: 'vocal', authorId: user.id, authorUsername: user.username,
+          id: uuid(), name: 'Lead Vocal', kind: 'vocal', authorId: user.id, authorUsername: user.username,
           peaks: [], durationSec: 0, volume: 0.95, pan: 0, muted: false, solo: false, armed: true,
-          trimStart: 0, trimEnd: 1, createdAt: new Date().toISOString(),
+          trimStart: 0, trimEnd: 1, createdAt: now,
         },
       ],
       collaborators: [], comments: [], versions: [],
-      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      createdAt: now, updatedAt: now,
     };
     upsertProject(p);
     setActiveProjectId(p.id);
@@ -170,19 +189,30 @@ export const StudioView: React.FC = () => {
     if (err) { toast(err, 'pink'); return; }
     try {
       toast(`Decoding "${file.name}"…`, 'green');
-      const key = uid('beat');
-      await putBlob(key, file);
+      const uploaded = await uploadMediaAsset('beats', user.id, file, 'mp3');
       const buf = await engine.decodeBlob(file);
       const peaks = computeWaveformPeaks(buf, 160);
       const detectedKey = detectKeyFromSamples(buf.getChannelData(0), buf.sampleRate);
       const detectedBpm = detectBPMFromBuffer(buf);
-      const trackId = uid('trk');
+      const trackId = uuid();
       engine.setTrackBuffer(trackId, buf);
       const beatTrack: StudioTrack = {
-        id: trackId, name: file.name.replace(/\.[^.]+$/, ''), kind: 'beat',
-        authorId: user.id, authorUsername: user.username, mediaKey: key,
-        peaks, durationSec: buf.duration, volume: 0.85, pan: 0,
-        muted: false, solo: false, armed: false, trimStart: 0, trimEnd: 1,
+        id: trackId,
+        name: file.name.replace(/\.[^.]+$/, ''),
+        kind: 'beat',
+        authorId: user.id,
+        authorUsername: user.username,
+        mediaKey: uploaded.mediaKey,
+        remoteUrl: uploaded.remoteUrl,
+        peaks,
+        durationSec: buf.duration,
+        volume: 0.85,
+        pan: 0,
+        muted: false,
+        solo: false,
+        armed: false,
+        trimStart: 0,
+        trimEnd: 1,
         createdAt: new Date().toISOString(),
       };
       updateProject({
@@ -197,6 +227,39 @@ export const StudioView: React.FC = () => {
     }
   };
 
+  const handleGenerateBeat = async () => {
+    try {
+      const synth = synthesizeBeatLoop(project.bpm, project.musicalKey, project.musicalScale, 44100);
+      const uploaded = await uploadMediaAsset('beats', user.id, synth.wavBlob, 'wav');
+      const buf = await engine.decodeBlob(synth.wavBlob);
+      const trackId = uuid();
+      engine.setTrackBuffer(trackId, buf);
+      const beatTrack: StudioTrack = {
+        id: trackId,
+        name: `808 Groove (${project.musicalKey} ${project.musicalScale} · ${project.bpm} BPM)`,
+        kind: 'beat',
+        authorId: user.id,
+        authorUsername: user.username,
+        mediaKey: uploaded.mediaKey,
+        remoteUrl: uploaded.remoteUrl,
+        peaks: synth.peaks,
+        durationSec: buf.duration,
+        volume: 0.84,
+        pan: 0,
+        muted: false,
+        solo: false,
+        armed: false,
+        trimStart: 0,
+        trimEnd: 1,
+        createdAt: new Date().toISOString(),
+      };
+      updateProject({ tracks: [beatTrack, ...project.tracks] });
+      toast(`Generated 4-bar 808 beat in ${project.musicalKey} ${project.musicalScale} at ${project.bpm} BPM!`, 'green');
+    } catch (e) {
+      toast(`Beat synth failed: ${String(e)}`, 'pink');
+    }
+  };
+
   const handleTogglePlay = async () => {
     if (engine.isPlaying) {
       engine.pause();
@@ -204,7 +267,7 @@ export const StudioView: React.FC = () => {
     } else {
       await engine.playProject(project, preset);
       setIsPlaying(engine.isPlaying);
-      if (!engine.isPlaying) toast('Import a beat or record a vocal track first.', 'pink');
+      if (!engine.isPlaying) toast('Import a beat, generate an 808 groove, or record a vocal track first.', 'pink');
     }
   };
 
@@ -216,11 +279,15 @@ export const StudioView: React.FC = () => {
         setIsPlaying(false);
         if (res) {
           const armed = project.tracks.find((t) => t.armed && t.kind !== 'beat') || project.tracks.find((t) => t.kind !== 'beat');
-          const key = uid('vox');
-          await putBlob(key, res.blob);
+          const uploaded = await uploadMediaAsset('vocals', user.id, res.blob, 'webm');
           if (armed) {
             engine.setTrackBuffer(armed.id, res.buffer);
-            updateTrack(armed.id, { mediaKey: key, peaks: res.peaks, durationSec: res.buffer.duration });
+            updateTrack(armed.id, {
+              mediaKey: uploaded.mediaKey,
+              remoteUrl: uploaded.remoteUrl,
+              peaks: res.peaks,
+              durationSec: res.buffer.duration,
+            });
             toast(`Saved vocal take to "${armed.name}" (${res.buffer.duration.toFixed(1)}s)`, 'pink');
           }
         }
@@ -246,15 +313,25 @@ export const StudioView: React.FC = () => {
       const blob = await engine.exportProject(project, preset, exportFormat, 24);
       const safeName = project.title.replace(/[^a-z0-9_-]+/gi, '_');
       if (publishAfter) {
-        const audioKey = uid('song_pub');
-        await putBlob(audioKey, blob);
+        const uploaded = await uploadMediaAsset('songs', user.id, blob, exportFormat);
         const credits = Array.from(new Set([`@${project.ownerUsername}`, ...project.collaborators.filter((c) => c.status === 'accepted').map((c) => `@${c.username}`)]));
         publishSong({
-          artistId: user.id, artistName: user.displayName, artistUsername: user.username,
-          projectId: project.id, title: project.title, genre: 'Underground',
-          bpm: project.bpm, musicalKey: `${project.musicalKey} ${project.musicalScale}`,
-          audioKey, durationSec: engine.duration, credits,
-          allowSoundReuse: true, isOpenVerse: project.isOpenVerse, isPromoted: false, isExclusive: false,
+          artistId: user.id,
+          artistName: user.displayName,
+          artistUsername: user.username,
+          projectId: project.id,
+          title: project.title,
+          genre: 'Underground',
+          bpm: project.bpm,
+          musicalKey: `${project.musicalKey} ${project.musicalScale}`,
+          audioKey: uploaded.mediaKey,
+          audioUrl: uploaded.remoteUrl,
+          durationSec: engine.duration,
+          credits,
+          allowSoundReuse: true,
+          isOpenVerse: project.isOpenVerse,
+          isPromoted: false,
+          isExclusive: false,
         });
         setExploreTab('music');
         setMainTab('explore');
@@ -275,16 +352,17 @@ export const StudioView: React.FC = () => {
   };
 
   const saveVersionSnapshot = () => {
-    const v = {
-      id: uid('ver'),
-      label: `v${project.versions.length + 1} · ${preset.name}`,
+    const label = `v${project.versions.length + 1} · ${preset.name}`;
+    addProjectVersion(project.id, {
+      label,
       authorUsername: user.username,
-      createdAt: new Date().toISOString(),
-      bpm: project.bpm, key: project.musicalKey, scale: project.musicalScale,
-      presetName: preset.name, trackCount: project.tracks.length,
-    };
-    updateProject({ versions: [v, ...project.versions] });
-    toast(`Saved version snapshot ${v.label}`, 'green');
+      bpm: project.bpm,
+      key: project.musicalKey,
+      scale: project.musicalScale,
+      presetName: preset.name,
+      trackCount: project.tracks.length,
+    });
+    toast(`Saved version snapshot ${label}`, 'green');
   };
 
   return (
@@ -303,6 +381,11 @@ export const StudioView: React.FC = () => {
             <span className="vp-chip mono">{project.bpm} BPM</span>
             <span className="vp-chip pink mono">{preset.name}</span>
             {project.isOpenVerse && <span className="vp-chip pink mono">OPEN VERSE</span>}
+            {mode === 'supabase' && (
+              <span className={`vp-chip mono ${realtimeConnected ? 'green' : ''}`}>
+                <Radio size={10} /> {realtimeConnected ? 'Collab Sync Live' : 'Cloud Sync'}
+              </span>
+            )}
           </div>
         </div>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -330,7 +413,7 @@ export const StudioView: React.FC = () => {
 
       {/* TRANSPORT + INDEPENDENT BUS VOLUME */}
       <div className="vp-card" style={{ marginBottom: 12, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <button type="button" className="vp-btn vp-btn-ghost" style={{ width: 40, height: 40, padding: 0 }} onClick={() => { engine.stop(); setIsPlaying(false); setProgress(0); }} aria-label="Stop">
             <Square size={15} fill="currentColor" />
           </button>
@@ -342,7 +425,10 @@ export const StudioView: React.FC = () => {
           </button>
           <input ref={fileRef} type="file" accept="audio/*,.mp3,.wav,.m4a" hidden onChange={(e) => { void handleImportBeat(e.target.files?.[0]); e.target.value = ''; }} />
           <button type="button" className="vp-btn vp-btn-green-out vp-btn-sm" onClick={() => fileRef.current?.click()}>
-            <Upload size={14} /> Import MP3/WAV/M4A
+            <Upload size={14} /> Import Beat
+          </button>
+          <button type="button" className="vp-btn vp-btn-pink-out vp-btn-sm" onClick={() => void handleGenerateBeat()}>
+            <Sparkles size={14} /> 808 Beat Synth
           </button>
         </div>
 
@@ -379,7 +465,7 @@ export const StudioView: React.FC = () => {
                 tracks: [
                   ...project.tracks,
                   {
-                    id: uid('trk'), name: `Vocal Track ${project.tracks.length + 1}`, kind: 'vocal',
+                    id: uuid(), name: `Vocal Track ${project.tracks.length + 1}`, kind: 'vocal',
                     authorId: user.id, authorUsername: user.username, peaks: [], durationSec: 0,
                     volume: 0.85, pan: 0, muted: false, solo: false, armed: false,
                     trimStart: 0, trimEnd: 1, createdAt: new Date().toISOString(),
@@ -398,13 +484,14 @@ export const StudioView: React.FC = () => {
                   <span className={`vp-badge-dot ${t.kind === 'beat' ? 'beat' : 'vocal'}`} />
                   <strong style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.name}</strong>
                 </div>
+                <div className="dim mono" style={{ fontSize: 10 }}>@{t.authorUsername}</div>
                 <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                   <button type="button" className={`vp-chip mono ${t.muted ? 'pink' : ''}`} onClick={() => updateTrack(t.id, { muted: !t.muted })}>M</button>
                   <button type="button" className={`vp-chip mono ${t.solo ? 'green' : ''}`} onClick={() => updateTrack(t.id, { solo: !t.solo })}>S</button>
                   {t.kind !== 'beat' && (
                     <button type="button" className={`vp-chip mono ${t.armed ? 'pink' : ''}`} style={t.armed ? { background: 'var(--pink)', color: '#09090b' } : {}} onClick={() => updateProject({ tracks: project.tracks.map((x) => ({ ...x, armed: x.id === t.id })) })}>R</button>
                   )}
-                  <button type="button" className="vp-chip mono" onClick={() => updateProject({ tracks: project.tracks.filter((x) => x.id !== t.id) })} aria-label="Delete track">×</button>
+                  <button type="button" className="vp-chip mono" onClick={() => removeTrackFromProject(project.id, t.id)} aria-label="Delete track">×</button>
                 </div>
                 <input type="range" className={`vp-slider ${t.kind === 'beat' ? '' : 'pink'}`} min={0} max={1.4} step={0.02} value={t.volume} onChange={(e) => updateTrack(t.id, { volume: Number(e.target.value) })} />
               </div>
@@ -412,7 +499,7 @@ export const StudioView: React.FC = () => {
                 <WaveformCanvas peaks={t.peaks} color={t.kind === 'beat' ? '#39FF88' : '#FF4FA3'} trimStart={t.trimStart} trimEnd={t.trimEnd} progress={progress} />
                 {t.peaks.length === 0 ? (
                   <div className="dim mono" style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', textAlign: 'center', padding: '0 10px', fontSize: 11, pointerEvents: 'none' }}>
-                    Arm R and hit Record — or import a beat
+                    Arm R and hit Record — or import/generate a beat
                   </div>
                 ) : (
                   <div style={{ display: 'flex', gap: 10, padding: '2px 4px', fontSize: 10 }} className="mono dim">
@@ -445,7 +532,7 @@ export const StudioView: React.FC = () => {
         <aside className="vp-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div className="vp-tabs">
             <button type="button" className={`vp-tab ${rackTab === 'autotune' ? 'active-pink' : ''}`} onClick={() => setRackTab('autotune')}>Auto-Tune</button>
-            <button type="button" className={`vp-tab ${rackTab === 'presets' ? 'active-pink' : ''}`} onClick={() => setRackTab('presets')}>Presets (12)</button>
+            <button type="button" className={`vp-tab ${rackTab === 'presets' ? 'active-pink' : ''}`} onClick={() => setRackTab('presets')}>Presets ({allPresets.length})</button>
             <button type="button" className={`vp-tab ${rackTab === 'collab' ? 'active-green' : ''}`} onClick={() => setRackTab('collab')}>Collab</button>
             <button type="button" className={`vp-tab ${rackTab === 'versions' ? 'active-green' : ''}`} onClick={() => setRackTab('versions')}>History</button>
           </div>
@@ -484,6 +571,10 @@ export const StudioView: React.FC = () => {
                 </label>
               </div>
 
+              <label className="vp-label">
+                <span>Tempo <strong className="green mono">{project.bpm} BPM</strong></span>
+                <input type="range" className="vp-slider" min={70} max={200} value={project.bpm} onChange={(e) => updateProject({ bpm: Number(e.target.value) })} />
+              </label>
               <label className="vp-label">
                 <span>Strength <strong className="pink mono">{project.autotuneStrength}%</strong></span>
                 <input type="range" className="vp-slider pink" min={0} max={100} value={project.autotuneStrength} onChange={(e) => updateProject({ autotuneStrength: Number(e.target.value) })} />
@@ -534,7 +625,7 @@ export const StudioView: React.FC = () => {
               <form style={{ display: 'flex', gap: 6 }} onSubmit={(e) => {
                 e.preventDefault();
                 if (!newPresetName.trim()) return;
-                saveCustomPreset({ ...preset, id: uid('pre'), name: newPresetName.trim(), category: 'Custom', isPremium: false });
+                saveCustomPreset({ ...preset, id: uuid(), name: newPresetName.trim(), category: 'Custom', isPremium: false });
                 setNewPresetName('');
               }}>
                 <input className="vp-input" style={{ padding: '7px 10px', fontSize: 12 }} placeholder="Save custom preset…" value={newPresetName} onChange={(e) => setNewPresetName(e.target.value)} />
@@ -581,11 +672,12 @@ export const StudioView: React.FC = () => {
                 <form style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }} onSubmit={(e) => {
                   e.preventDefault();
                   if (!commentText.trim()) return;
-                  updateProject({
-                    comments: [
-                      { id: uid('pc'), trackId: commentTrackId || undefined, authorId: user.id, authorUsername: user.username, timestampSec: engine.getCurrentTime(), body: commentText.trim(), createdAt: new Date().toISOString() },
-                      ...project.comments,
-                    ],
+                  addProjectComment(project.id, {
+                    trackId: commentTrackId || undefined,
+                    authorId: user.id,
+                    authorUsername: user.username,
+                    timestampSec: engine.getCurrentTime(),
+                    body: commentText.trim(),
                   });
                   setCommentText('');
                 }}>
@@ -598,7 +690,7 @@ export const StudioView: React.FC = () => {
                     <button type="submit" className="vp-btn vp-btn-pink-out vp-btn-sm">Add</button>
                   </div>
                 </form>
-                {project.comments.slice(0, 4).map((cm) => (
+                {project.comments.slice(0, 6).map((cm) => (
                   <div key={cm.id} className="vp-card-tight" style={{ fontSize: 12, marginBottom: 4 }}>
                     <strong className="green">@{cm.authorUsername}</strong> <span className="dim mono">{(cm.timestampSec || 0).toFixed(1)}s</span>: {cm.body}
                   </div>

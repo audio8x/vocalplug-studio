@@ -3,17 +3,18 @@ import {
   Bookmark, Heart, ImagePlus, MessageCircle, Mic, Music2, Pin, Plus, Repeat2, Share2, X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { formatRelativeTime, getBlob, putBlob, uid } from '../lib/localDb';
-import { validateMediaFile } from '../lib/supabase';
+import { formatRelativeTime, getBlob } from '../lib/localDb';
+import { uploadMediaAsset, validateMediaFile } from '../lib/supabase';
 import type { SocialPost, Story } from '../types/models';
 
 export const HomeFeedView: React.FC = () => {
   const {
     user, data, setMainTab, createPost, createStory,
     togglePostLike, togglePostRepost, togglePostSave, togglePostPin,
-    addPostComment, toggleFollow, toast, playSong, setViewingProfileId,
+    addPostComment, toggleFollow, toast, playSong, openProfile, openHashtag,
   } = useApp();
 
+  const [feedScope, setFeedScope] = useState<'all' | 'following'>('all');
   const [showCompose, setShowCompose] = useState(false);
   const [showStoryModal, setShowStoryModal] = useState(false);
   const [viewingStory, setViewingStory] = useState<Story | null>(null);
@@ -23,6 +24,7 @@ export const HomeFeedView: React.FC = () => {
   const [mediaFiles, setMediaFiles] = useState<File[]>([]);
   const [storyFile, setStoryFile] = useState<File | null>(null);
   const [storyCaption, setStoryCaption] = useState('');
+  const [uploading, setUploading] = useState(false);
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [carouselIdx, setCarouselIdx] = useState<Record<string, number>>({});
@@ -30,6 +32,7 @@ export const HomeFeedView: React.FC = () => {
   // Filter out stories older than 24 hours
   const activeStories = data.stories.filter((s) => new Date(s.expiresAt).getTime() > Date.now());
   const blockedIds = new Set(data.blocks.filter(([b]) => b === user?.id).map(([, t]) => t));
+  const followingIds = new Set(data.follows.filter(([f]) => f === user?.id).map(([, t]) => t));
 
   // Hydrate persistent IndexedDB media blobs into object URLs
   useEffect(() => {
@@ -49,6 +52,9 @@ export const HomeFeedView: React.FC = () => {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data.posts.length, data.stories.length]);
 
+  const resolveStorySrc = (st: Story): string | undefined =>
+    (st.mediaKey ? mediaUrls[st.mediaKey] : undefined) || st.mediaUrl || undefined;
+
   const handlePublishPost = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
@@ -56,38 +62,45 @@ export const HomeFeedView: React.FC = () => {
       toast('Add a caption or media file.', 'pink');
       return;
     }
-    const items: SocialPost['mediaItems'] = [];
-    for (const f of mediaFiles) {
-      const err = validateMediaFile(f);
-      if (err) { toast(err, 'pink'); return; }
-      const key = uid('media');
-      await putBlob(key, f);
-      const url = URL.createObjectURL(f);
-      setMediaUrls((prev) => ({ ...prev, [key]: url }));
-      items.push({ url: '', mediaKey: key, type: f.type.startsWith('video/') ? 'video' : 'image' });
-    }
-    const hashtags = Array.from(new Set((caption.match(/#[a-zA-Z0-9_]+/g) || []).map((t) => t.toLowerCase())));
-    const mentions = Array.from(new Set((caption.match(/@[a-zA-Z0-9_]+/g) || []).map((m) => m.toLowerCase())));
-    const resolvedKind = items.length > 1 ? 'carousel' : items[0]?.type === 'video' ? kind === 'photo' ? 'video' : kind : kind;
+    setUploading(true);
+    try {
+      const items: SocialPost['mediaItems'] = [];
+      for (const f of mediaFiles) {
+        const err = validateMediaFile(f);
+        if (err) { toast(err, 'pink'); return; }
+        const uploaded = await uploadMediaAsset('media', user.id, f);
+        setMediaUrls((prev) => ({ ...prev, [uploaded.mediaKey]: uploaded.localObjectUrl }));
+        items.push({
+          url: uploaded.remoteUrl || '',
+          mediaKey: uploaded.mediaKey,
+          type: f.type.startsWith('video/') ? 'video' : 'image',
+        });
+      }
+      const hashtags = Array.from(new Set((caption.match(/#[a-zA-Z0-9_]+/g) || []).map((t) => t.toLowerCase())));
+      const mentions = Array.from(new Set((caption.match(/@[a-zA-Z0-9_]+/g) || []).map((m) => m.toLowerCase())));
+      const resolvedKind = items.length > 1 ? 'carousel' : items[0]?.type === 'video' ? (kind === 'photo' ? 'video' : kind) : kind;
 
-    createPost({
-      authorId: user.id,
-      authorName: user.displayName,
-      authorUsername: user.username,
-      authorAvatar: user.avatarUrl,
-      kind: resolvedKind,
-      caption: caption.trim(),
-      mediaItems: items,
-      hashtags,
-      mentions,
-      attachedSongId: attachedSongId || undefined,
-      isPinned: false,
-      isPromoted: false,
-    });
-    setCaption('');
-    setMediaFiles([]);
-    setAttachedSongId('');
-    setShowCompose(false);
+      createPost({
+        authorId: user.id,
+        authorName: user.displayName,
+        authorUsername: user.username,
+        authorAvatar: user.avatarUrl,
+        kind: resolvedKind,
+        caption: caption.trim(),
+        mediaItems: items,
+        hashtags,
+        mentions,
+        attachedSongId: attachedSongId || undefined,
+        isPinned: false,
+        isPromoted: false,
+      });
+      setCaption('');
+      setMediaFiles([]);
+      setAttachedSongId('');
+      setShowCompose(false);
+    } finally {
+      setUploading(false);
+    }
   };
 
   const handlePublishStory = async (e: React.FormEvent) => {
@@ -95,26 +108,30 @@ export const HomeFeedView: React.FC = () => {
     if (!user || !storyFile) return;
     const err = validateMediaFile(storyFile);
     if (err) { toast(err, 'pink'); return; }
-    const key = uid('story');
-    await putBlob(key, storyFile);
-    const url = URL.createObjectURL(storyFile);
-    setMediaUrls((prev) => ({ ...prev, [key]: url }));
-    createStory({
-      authorId: user.id,
-      authorName: user.displayName,
-      authorUsername: user.username,
-      mediaUrl: '',
-      mediaKey: key,
-      mediaType: storyFile.type.startsWith('video/') ? 'video' : 'image',
-      caption: storyCaption.trim() || undefined,
-    });
-    setStoryFile(null);
-    setStoryCaption('');
-    setShowStoryModal(false);
+    setUploading(true);
+    try {
+      const uploaded = await uploadMediaAsset('stories', user.id, storyFile);
+      setMediaUrls((prev) => ({ ...prev, [uploaded.mediaKey]: uploaded.localObjectUrl }));
+      createStory({
+        authorId: user.id,
+        authorName: user.displayName,
+        authorUsername: user.username,
+        mediaUrl: uploaded.remoteUrl || '',
+        mediaKey: uploaded.mediaKey,
+        mediaType: storyFile.type.startsWith('video/') ? 'video' : 'image',
+        caption: storyCaption.trim() || undefined,
+      });
+      setStoryFile(null);
+      setStoryCaption('');
+      setShowStoryModal(false);
+    } finally {
+      setUploading(false);
+    }
   };
 
   const feedPosts = data.posts
     .filter((p) => !blockedIds.has(p.authorId))
+    .filter((p) => feedScope === 'all' || followingIds.has(p.authorId) || p.authorId === user?.id)
     .sort((a, b) => Number(b.isPinned) - Number(a.isPinned) || b.createdAt.localeCompare(a.createdAt));
 
   return (
@@ -124,12 +141,16 @@ export const HomeFeedView: React.FC = () => {
           <h1>Home <span className="green">Feed</span></h1>
           <p>24h stories, studio drops, photos, carousels, and freestyles from underground artists.</p>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="vp-tabs">
+            <button type="button" className={`vp-tab ${feedScope === 'all' ? 'active-green' : ''}`} onClick={() => setFeedScope('all')}>For You</button>
+            <button type="button" className={`vp-tab ${feedScope === 'following' ? 'active-pink' : ''}`} onClick={() => setFeedScope('following')}>Following</button>
+          </div>
           <button type="button" className="vp-btn vp-btn-pink vp-btn-sm" onClick={() => setShowCompose(true)}>
             <ImagePlus size={15} /> New Post
           </button>
           <button type="button" className="vp-btn vp-btn-green vp-btn-sm" onClick={() => setMainTab('studio')}>
-            <Mic size={15} /> Open Studio
+            <Mic size={15} /> Studio
           </button>
         </div>
       </div>
@@ -142,24 +163,27 @@ export const HomeFeedView: React.FC = () => {
           </div>
           <span>Add Story</span>
         </button>
-        {activeStories.map((st) => (
-          <button key={st.id} type="button" className="vp-story-item" onClick={() => setViewingStory(st)}>
-            <div className="vp-story-ring">
-              <div className="vp-avatar-inner">
-                {st.mediaType === 'image' && st.mediaKey && mediaUrls[st.mediaKey]
-                  ? <img src={mediaUrls[st.mediaKey]} alt={st.authorUsername} />
-                  : st.authorUsername.slice(0, 2).toUpperCase()}
+        {activeStories.map((st) => {
+          const src = resolveStorySrc(st);
+          return (
+            <button key={st.id} type="button" className="vp-story-item" onClick={() => setViewingStory(st)}>
+              <div className="vp-story-ring">
+                <div className="vp-avatar-inner">
+                  {st.mediaType === 'image' && src
+                    ? <img src={src} alt={st.authorUsername} />
+                    : st.authorUsername.slice(0, 2).toUpperCase()}
+                </div>
               </div>
-            </div>
-            <span style={{ maxWidth: 64, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>@{st.authorUsername}</span>
-          </button>
-        ))}
+              <span style={{ maxWidth: 64, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>@{st.authorUsername}</span>
+            </button>
+          );
+        })}
       </div>
 
       {/* POSTS LIST */}
       {feedPosts.length === 0 ? (
         <div className="vp-empty">
-          <strong>Your feed is ready for its first drop.</strong>
+          <strong>{feedScope === 'following' ? 'No posts from artists you follow yet.' : 'Your feed is ready for its first drop.'}</strong>
           <p style={{ margin: '0 0 14px' }}>Upload a photo, carousel, freestyle video, or studio teaser with hashtags and attached music.</p>
           <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
             <button type="button" className="vp-btn vp-btn-pink vp-btn-sm" onClick={() => setShowCompose(true)}>Create First Post</button>
@@ -172,11 +196,13 @@ export const HomeFeedView: React.FC = () => {
             const liked = Boolean(user && post.likes.includes(user.id));
             const reposted = Boolean(user && post.reposts.includes(user.id));
             const saved = Boolean(user && post.savedBy.includes(user.id));
-            const isFollowing = Boolean(user && data.follows.some(([f, t]) => f === user.id && t === post.authorId));
+            const isFollowing = Boolean(user && followingIds.has(post.authorId));
             const idx = carouselIdx[post.id] || 0;
             const activeMedia = post.mediaItems[idx];
-            const mediaSrc = activeMedia?.mediaKey ? mediaUrls[activeMedia.mediaKey] : activeMedia?.url;
+            const mediaSrc = (activeMedia?.mediaKey ? mediaUrls[activeMedia.mediaKey] : undefined) || activeMedia?.url;
             const attachedSong = post.attachedSongId ? data.songs.find((s) => s.id === post.attachedSongId) : null;
+            const authorProf = data.profiles.find((p) => p.id === post.authorId);
+            const avatarUrl = authorProf?.avatarUrl || post.authorAvatar;
 
             return (
               <article key={post.id} className="vp-card">
@@ -184,9 +210,13 @@ export const HomeFeedView: React.FC = () => {
                   <button
                     type="button"
                     style={{ display: 'flex', alignItems: 'center', gap: 10, textAlign: 'left' }}
-                    onClick={() => { setViewingProfileId(post.authorId); setMainTab('profile'); }}
+                    onClick={() => openProfile(post.authorId)}
                   >
-                    <div className="vp-avatar"><div className="vp-avatar-inner">{post.authorUsername.slice(0, 2).toUpperCase()}</div></div>
+                    <div className="vp-avatar">
+                      <div className="vp-avatar-inner">
+                        {avatarUrl ? <img src={avatarUrl} alt={post.authorUsername} /> : post.authorUsername.slice(0, 2).toUpperCase()}
+                      </div>
+                    </div>
                     <div>
                       <strong style={{ display: 'block', fontSize: 13.5 }}>{post.authorName}</strong>
                       <span className="dim mono" style={{ fontSize: 11 }}>@{post.authorUsername} · {formatRelativeTime(post.createdAt)}</span>
@@ -195,7 +225,7 @@ export const HomeFeedView: React.FC = () => {
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                     {post.isPinned && <span className="vp-chip green"><Pin size={11} /> Pinned</span>}
                     {user && post.authorId === user.id ? (
-                      <button type="button" className="vp-btn vp-btn-ghost vp-btn-sm" onClick={() => togglePostPin(post.id)}>
+                      <button type="button" className="vp-btn vp-btn-ghost vp-btn-sm" onClick={() => togglePostPin(post.id)} aria-label="Pin post">
                         <Pin size={13} />
                       </button>
                     ) : user ? (
@@ -232,7 +262,11 @@ export const HomeFeedView: React.FC = () => {
                 {post.caption && <p style={{ margin: '0 0 8px', whiteSpace: 'pre-wrap' }}>{post.caption}</p>}
                 {post.hashtags.length > 0 && (
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-                    {post.hashtags.map((h) => <span key={h} className="vp-chip pink mono">{h}</span>)}
+                    {post.hashtags.map((h) => (
+                      <button key={h} type="button" className="vp-chip pink mono" onClick={() => openHashtag(h)}>
+                        {h}
+                      </button>
+                    ))}
                   </div>
                 )}
 
@@ -272,14 +306,14 @@ export const HomeFeedView: React.FC = () => {
                       <Share2 size={15} />
                     </button>
                   </div>
-                  <button type="button" onClick={() => togglePostSave(post.id)} className={saved ? 'pink' : 'muted'}>
+                  <button type="button" onClick={() => togglePostSave(post.id)} className={saved ? 'pink' : 'muted'} aria-label="Save post">
                     <Bookmark size={16} fill={saved ? 'currentColor' : 'none'} />
                   </button>
                 </div>
 
                 {post.comments.length > 0 && (
                   <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5 }}>
-                    {post.comments.slice(-3).map((c) => (
+                    {post.comments.slice(-4).map((c) => (
                       <div key={c.id}><strong className="green">@{c.authorUsername}</strong> {c.body}</div>
                     ))}
                   </div>
@@ -345,7 +379,9 @@ export const HomeFeedView: React.FC = () => {
                 </select>
               </label>
             )}
-            <button type="submit" className="vp-btn vp-btn-pink">Publish Post</button>
+            <button type="submit" disabled={uploading} className="vp-btn vp-btn-pink">
+              {uploading ? 'Uploading Media…' : 'Publish Post'}
+            </button>
           </form>
         </div>
       )}
@@ -366,7 +402,9 @@ export const HomeFeedView: React.FC = () => {
               Story Caption (optional)
               <input className="vp-input" value={storyCaption} onChange={(e) => setStoryCaption(e.target.value)} placeholder="Dropping tonight at midnight" />
             </label>
-            <button type="submit" className="vp-btn vp-btn-green">Share Story (24h)</button>
+            <button type="submit" disabled={uploading} className="vp-btn vp-btn-green">
+              {uploading ? 'Uploading Story…' : 'Share Story (24h)'}
+            </button>
           </form>
         </div>
       )}
@@ -376,13 +414,15 @@ export const HomeFeedView: React.FC = () => {
         <div className="vp-modal-bg" onClick={() => setViewingStory(null)}>
           <div className="vp-modal" onClick={(e) => e.stopPropagation()} style={{ padding: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-              <strong className="green">@{viewingStory.authorUsername}</strong>
+              <button type="button" className="green" style={{ fontWeight: 700 }} onClick={() => { setViewingStory(null); openProfile(viewingStory.authorId); }}>
+                @{viewingStory.authorUsername}
+              </button>
               <button type="button" onClick={() => setViewingStory(null)}><X size={18} /></button>
             </div>
-            {viewingStory.mediaKey && mediaUrls[viewingStory.mediaKey] && (
+            {resolveStorySrc(viewingStory) && (
               viewingStory.mediaType === 'video'
-                ? <video src={mediaUrls[viewingStory.mediaKey]} controls autoPlay style={{ width: '100%', maxHeight: 480, borderRadius: 12 }} />
-                : <img src={mediaUrls[viewingStory.mediaKey]} alt={viewingStory.caption || 'Story'} style={{ width: '100%', maxHeight: 480, objectFit: 'cover', borderRadius: 12 }} />
+                ? <video src={resolveStorySrc(viewingStory)} controls autoPlay style={{ width: '100%', maxHeight: 480, borderRadius: 12 }} />
+                : <img src={resolveStorySrc(viewingStory)} alt={viewingStory.caption || 'Story'} style={{ width: '100%', maxHeight: 480, objectFit: 'cover', borderRadius: 12 }} />
             )}
             {viewingStory.caption && <p style={{ margin: '10px 0 0' }}>{viewingStory.caption}</p>}
           </div>
