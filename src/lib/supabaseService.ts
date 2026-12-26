@@ -98,6 +98,11 @@ export function mapProjectRow(
 ): StudioProject {
   const ownerId = String(row.owner_id);
   const dsp = (row.dsp_settings as Record<string, unknown> | null) ?? {};
+  const trackMeta = (dsp.trackMeta as Record<string, Partial<StudioTrack>> | undefined) ?? {};
+  const enrichedTracks = tracks.map((t) => {
+    const meta = trackMeta[t.id];
+    return meta ? { ...t, ...meta } : t;
+  });
   return {
     id: String(row.id),
     ownerId,
@@ -116,10 +121,17 @@ export function mapProjectRow(
     lowLatencyMonitor: Boolean(dsp.lowLatencyMonitor ?? false),
     beatVolume: Number(row.beat_volume ?? 0.78),
     vocalVolume: Number(row.vocal_volume ?? 0.92),
+    metronomeEnabled: Boolean(dsp.metronomeEnabled ?? false),
+    loopEnabled: Boolean(dsp.loopEnabled ?? false),
+    loopStartSec: typeof dsp.loopStartSec === 'number' ? dsp.loopStartSec : 0,
+    loopEndSec: typeof dsp.loopEndSec === 'number' ? dsp.loopEndSec : 16,
+    latencyCompensationMs:
+      typeof dsp.latencyCompensationMs === 'number' ? dsp.latencyCompensationMs : undefined,
+    snapToGrid: dsp.snapToGrid !== false,
     isPublic: Boolean(row.is_public),
     isOpenVerse: Boolean(row.is_open_verse),
     openVersePrompt: (row.open_verse_prompt as string | null) ?? undefined,
-    tracks,
+    tracks: enrichedTracks,
     collaborators,
     comments,
     versions,
@@ -647,6 +659,26 @@ export const cloudApi = {
         formantBias: proj.formantBias,
         gateThresholdDb: proj.gateThresholdDb,
         lowLatencyMonitor: proj.lowLatencyMonitor,
+        metronomeEnabled: Boolean(proj.metronomeEnabled),
+        loopEnabled: Boolean(proj.loopEnabled),
+        loopStartSec: proj.loopStartSec ?? 0,
+        loopEndSec: proj.loopEndSec ?? 16,
+        latencyCompensationMs: proj.latencyCompensationMs,
+        snapToGrid: proj.snapToGrid !== false,
+        trackMeta: Object.fromEntries(
+          proj.tracks.map((t) => [
+            t.id,
+            {
+              clips: t.clips,
+              presetId: t.presetId,
+              autotuneEnabled: t.autotuneEnabled,
+              autotuneStrength: t.autotuneStrength,
+              autotuneRetuneMs: t.autotuneRetuneMs,
+              formantBias: t.formantBias,
+              gateThresholdDb: t.gateThresholdDb,
+            },
+          ])
+        ),
       },
       updated_at: new Date().toISOString(),
     });

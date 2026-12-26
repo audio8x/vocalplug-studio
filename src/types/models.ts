@@ -54,23 +54,44 @@ export interface VocalPreset {
   masterCeilingDb: number;
 }
 
+export interface AudioClip {
+  id: string;
+  name: string;
+  mediaKey?: string;
+  remoteUrl?: string;
+  startSec: number;         // Timeline position in seconds (>= 0)
+  offsetSec: number;        // Trim offset inside source audio in seconds
+  durationSec: number;      // Visible playable duration in seconds
+  sourceDurationSec: number;// Original decoded source audio duration
+  peaks: number[];          // Real audio peaks for this clip
+  createdAt: string;
+}
+
 export interface StudioTrack {
   id: string;
   name: string;
   kind: 'beat' | 'vocal' | 'double' | 'adlib' | 'hook' | 'verse';
   authorId: string;
   authorUsername: string;
-  mediaKey?: string;      // IndexedDB key for persistent audio blob
-  remoteUrl?: string;
+  mediaKey?: string;      // Legacy single-clip IndexedDB key
+  remoteUrl?: string;     // Legacy single-clip remote URL
   peaks: number[];
   durationSec: number;
+  clips?: AudioClip[];    // Multi-clip timeline items
   volume: number;
   pan: number;
   muted: boolean;
   solo: boolean;
   armed: boolean;
-  trimStart: number;      // 0..1 fraction
-  trimEnd: number;        // 0..1 fraction
+  trimStart: number;      // 0..1 fraction (legacy compatibility)
+  trimEnd: number;        // 0..1 fraction (legacy compatibility)
+  // Per-track vocal FX & pitch correction overrides
+  presetId?: string;
+  autotuneEnabled?: boolean;
+  autotuneStrength?: number;
+  autotuneRetuneMs?: number;
+  formantBias?: number;
+  gateThresholdDb?: number;
   createdAt: string;
 }
 
@@ -125,6 +146,12 @@ export interface StudioProject {
   lowLatencyMonitor: boolean;
   beatVolume: number;
   vocalVolume: number;
+  metronomeEnabled?: boolean;
+  loopEnabled?: boolean;
+  loopStartSec?: number;
+  loopEndSec?: number;
+  latencyCompensationMs?: number;
+  snapToGrid?: boolean;
   isPublic: boolean;
   isOpenVerse: boolean;
   openVersePrompt?: string;
