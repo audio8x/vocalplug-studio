@@ -1,0 +1,126 @@
+import type { VocalPreset } from '../types/models';
+
+export const MUSICAL_KEYS = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const;
+
+export const SCALE_INTERVALS = {
+  major: [0, 2, 4, 5, 7, 9, 11],
+  minor: [0, 2, 3, 5, 7, 8, 10],
+} as const;
+
+// All 12 built-in VocalPlug Studio DSP presets requested in the spec
+export const BUILTIN_VOCAL_PRESETS: VocalPreset[] = [
+  {
+    id: 'heavy-auto-tune',
+    name: 'Heavy Auto-Tune',
+    category: 'Auto-Tune',
+    description: 'Hard 0 ms snap pitch lock with sparkling presence and tight stereo slap.',
+    autotuneStrength: 100, retuneMs: 0, formantBias: 0, gateThresholdDb: -46,
+    hpfHz: 120, lowGain: -2.8, midGain: 2.2, airGain: 5.0, deEssDb: -4.2,
+    compThreshold: -24, compRatio: 6.5, drive: 14, delayMix: 0.22, reverbMix: 0.28, masterCeilingDb: -0.9,
+  },
+  {
+    id: 'melodic-rap',
+    name: 'Melodic Rap',
+    category: 'Rap / Melodic',
+    description: 'Fast glossy Auto-Tune blended with lush space and crisp top-end shimmer.',
+    autotuneStrength: 92, retuneMs: 6, formantBias: 0, gateThresholdDb: -48,
+    hpfHz: 115, lowGain: -2.0, midGain: 1.8, airGain: 4.8, deEssDb: -3.8,
+    compThreshold: -22, compRatio: 5.0, drive: 10, delayMix: 0.26, reverbMix: 0.36, masterCeilingDb: -1.0,
+  },
+  {
+    id: 'underground-rap',
+    name: 'Underground Rap',
+    category: 'Rap / Trap',
+    description: 'Punchy midrange cut, controlled sub boom, raw grit, and dark slap echo.',
+    autotuneStrength: 82, retuneMs: 14, formantBias: 0, gateThresholdDb: -44,
+    hpfHz: 110, lowGain: -2.2, midGain: 3.4, airGain: 4.2, deEssDb: -3.5,
+    compThreshold: -21, compRatio: 6.0, drive: 22, delayMix: 0.16, reverbMix: 0.20, masterCeilingDb: -0.8,
+  },
+  {
+    id: 'rage-vocals',
+    name: 'Rage Vocals',
+    category: 'Rage / Trap',
+    description: 'Aggressive harmonic saturation, bright upper shelf, and hard-locked pitch.',
+    isPremium: true,
+    autotuneStrength: 98, retuneMs: 2, formantBias: 1, gateThresholdDb: -42,
+    hpfHz: 150, lowGain: -3.8, midGain: 4.2, airGain: 6.2, deEssDb: -4.8,
+    compThreshold: -26, compRatio: 8.0, drive: 44, delayMix: 0.20, reverbMix: 0.26, masterCeilingDb: -0.6,
+  },
+  {
+    id: 'studio-clean',
+    name: 'Studio Clean',
+    category: 'Clean',
+    description: 'Transparent condenser clarity, natural leveling, and subtle room glue.',
+    autotuneStrength: 45, retuneMs: 36, formantBias: 0, gateThresholdDb: -52,
+    hpfHz: 88, lowGain: -0.8, midGain: 1.4, airGain: 3.0, deEssDb: -2.4,
+    compThreshold: -18, compRatio: 3.2, drive: 4, delayMix: 0.08, reverbMix: 0.14, masterCeilingDb: -1.0,
+  },
+  {
+    id: 'rnb-vocals',
+    name: 'R&B Vocals',
+    category: 'R&B',
+    description: 'Silky low-mid warmth, smooth opto compression, and velvet plate tail.',
+    autotuneStrength: 62, retuneMs: 26, formantBias: 0, gateThresholdDb: -50,
+    hpfHz: 85, lowGain: 1.8, midGain: 0.8, airGain: 3.2, deEssDb: -3.2,
+    compThreshold: -17, compRatio: 3.0, drive: 8, delayMix: 0.14, reverbMix: 0.34, masterCeilingDb: -1.0,
+  },
+  {
+    id: 'dark-vocals',
+    name: 'Dark Vocals',
+    category: 'Dark / Drill',
+    description: 'Moody rolled-off air, thick low-mid body, analog tape drive, cavernous verb.',
+    autotuneStrength: 78, retuneMs: 18, formantBias: -2, gateThresholdDb: -46,
+    hpfHz: 100, lowGain: 2.2, midGain: 2.6, airGain: -2.5, deEssDb: -2.0,
+    compThreshold: -22, compRatio: 5.5, drive: 30, delayMix: 0.24, reverbMix: 0.38, masterCeilingDb: -0.9,
+  },
+  {
+    id: 'dreamy-vocals',
+    name: 'Dreamy Vocals',
+    category: 'Ambient',
+    description: 'Weightless airy EQ, soft transient leveling, wide stereo delay & shimmer verb.',
+    isPremium: true,
+    autotuneStrength: 86, retuneMs: 12, formantBias: 1, gateThresholdDb: -50,
+    hpfHz: 170, lowGain: -3.4, midGain: 1.0, airGain: 5.5, deEssDb: -4.0,
+    compThreshold: -20, compRatio: 4.0, drive: 6, delayMix: 0.38, reverbMix: 0.52, masterCeilingDb: -1.1,
+  },
+  {
+    id: 'deep-vocals',
+    name: 'Deep Vocals',
+    category: 'FX / Tone',
+    description: 'Lowered formant gravity with chest-resonance boost and tight modern gate.',
+    autotuneStrength: 84, retuneMs: 16, formantBias: -4, gateThresholdDb: -45,
+    hpfHz: 75, lowGain: 3.8, midGain: 1.5, airGain: 1.8, deEssDb: -2.8,
+    compThreshold: -21, compRatio: 5.2, drive: 18, delayMix: 0.14, reverbMix: 0.24, masterCeilingDb: -0.9,
+  },
+  {
+    id: 'hyperpop-vocals',
+    name: 'Hyperpop Vocals',
+    category: 'Hyperpop',
+    description: 'High-energy formant lift, ultra-fast pitch lock, saturated sparkle.',
+    isPremium: true,
+    autotuneStrength: 100, retuneMs: 0, formantBias: 3, gateThresholdDb: -44,
+    hpfHz: 175, lowGain: -4.5, midGain: 3.8, airGain: 6.8, deEssDb: -5.2,
+    compThreshold: -27, compRatio: 9.0, drive: 48, delayMix: 0.25, reverbMix: 0.30, masterCeilingDb: -0.5,
+  },
+  {
+    id: 'headphone-studio',
+    name: 'Headphone Studio',
+    category: 'Mobile Mic',
+    description: 'Tuned specifically for wired earbud/headphone mics — cuts mud, tames plosives.',
+    autotuneStrength: 75, retuneMs: 18, formantBias: 0, gateThresholdDb: -40,
+    hpfHz: 145, lowGain: -3.2, midGain: 2.6, airGain: 3.6, deEssDb: -4.5,
+    compThreshold: -23, compRatio: 5.8, drive: 10, delayMix: 0.12, reverbMix: 0.18, masterCeilingDb: -1.0,
+  },
+  {
+    id: 'professional-mastering',
+    name: 'Professional Mastering',
+    category: 'Mastering',
+    description: 'Balanced studio glue, subtle air polish, controlled dynamics & streaming ceiling.',
+    isPremium: true,
+    autotuneStrength: 55, retuneMs: 28, formantBias: 0, gateThresholdDb: -54,
+    hpfHz: 70, lowGain: 1.0, midGain: 1.2, airGain: 2.6, deEssDb: -2.2,
+    compThreshold: -15, compRatio: 2.6, drive: 6, delayMix: 0.08, reverbMix: 0.14, masterCeilingDb: -1.0,
+  },
+];
+
+export const MUSIC_GENRES = ['All', 'Trap', 'Drill', 'Melodic Rap', 'Rage', 'Plug', 'R&B', 'Hyperpop', 'Lo-Fi', 'Freestyle'];
