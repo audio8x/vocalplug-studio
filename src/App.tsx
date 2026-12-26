@@ -67,7 +67,7 @@ const Shell: React.FC = () => {
     <div className="vp-shell">
       {/* DESKTOP SIDEBAR */}
       <aside className="vp-sidebar" aria-label="Primary navigation">
-        <img src="/logo.svg" alt="VocalPlug Studio" className="vp-logo-img" onClick={() => setMainTab('home')} />
+        <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="VocalPlug Studio" className="vp-logo-img" onClick={() => setMainTab('home')} />
 
         <nav className="vp-nav-list">
           <button type="button" className={`vp-nav-btn ${mainTab === 'home' ? 'active' : ''}`} onClick={() => setMainTab('home')}>
@@ -106,7 +106,7 @@ const Shell: React.FC = () => {
       {/* MAIN CONTENT */}
       <div className="vp-main">
         <header className="vp-topbar">
-          <img src="/logo.svg" alt="VocalPlug Studio" style={{ height: 32 }} onClick={() => setMainTab('home')} />
+          <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="VocalPlug Studio" style={{ height: 32 }} onClick={() => setMainTab('home')} />
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <span className={`vp-chip mono ${mode === 'supabase' && realtimeConnected ? 'green' : 'pink'}`} style={{ fontSize: 10 }}>
               {mode === 'supabase' ? (realtimeConnected ? 'LIVE' : 'CLOUD') : 'LOCAL'}

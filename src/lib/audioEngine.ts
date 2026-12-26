@@ -726,11 +726,18 @@ export class StudioAudioEngine {
     }
 
     this.recChunks = [];
-    this.mediaRecorder = new MediaRecorder(this.mediaStream);
+    const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/aac'];
+    const supportedMime =
+      typeof MediaRecorder.isTypeSupported === 'function'
+        ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t))
+        : undefined;
+    this.mediaRecorder = supportedMime
+      ? new MediaRecorder(this.mediaStream, { mimeType: supportedMime })
+      : new MediaRecorder(this.mediaStream);
     this.mediaRecorder.ondataavailable = (ev) => {
       if (ev.data.size > 0) this.recChunks.push(ev.data);
     };
-    this.mediaRecorder.start(100);
+    this.mediaRecorder.start(250);
     this.isRecording = true;
     await this.playProject(project, preset, this.pauseOffset);
   }
@@ -748,7 +755,7 @@ export class StudioAudioEngine {
         this.mediaStream?.getTracks().forEach((t) => t.stop());
         this.mediaStream = null;
         try {
-          const blob = new Blob(this.recChunks, { type: mr.mimeType || 'audio/webm' });
+          const blob = new Blob(this.recChunks, { type: mr.mimeType || 'audio/mp4' });
           const buffer = await this.decodeBlob(blob);
           resolve({ blob, buffer, peaks: computeWaveformPeaks(buffer, 160) });
         } catch (err) {

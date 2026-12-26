@@ -47,7 +47,7 @@ export const AuthView: React.FC = () => {
     <div className="vp-auth-wrap">
       <div className="vp-auth-card">
         <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 14 }}>
-          <img src="/logo.svg" alt="VocalPlug Studio" style={{ height: 50 }} />
+          <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="VocalPlug Studio" style={{ height: 50 }} />
         </div>
         <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 16 }}>
           <span className={`vp-chip mono ${mode === 'supabase' ? 'green' : 'pink'}`}>
