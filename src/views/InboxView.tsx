@@ -7,6 +7,7 @@ export const InboxView: React.FC = () => {
   const {
     user, data, startConversation, sendMessage, markConvoRead,
     markNotificationsRead, toggleBlock, submitReport, toast,
+    setActiveProjectId, setMainTab,
   } = useApp();
 
   const [tab, setTab] = useState<'dms' | 'requests' | 'notifications'>('dms');
@@ -77,12 +78,23 @@ export const InboxView: React.FC = () => {
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {myNotifs.map((n) => (
-              <div key={n.id} className="vp-card-tight" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div key={n.id} className="vp-card-tight" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <div>
                   <span className={`vp-chip ${n.kind === 'collab_invite' ? 'pink' : 'green'} mono`} style={{ marginRight: 8 }}>{n.kind}</span>
                   {n.message}
                 </div>
-                <span className="dim mono" style={{ fontSize: 11 }}>{formatRelativeTime(n.createdAt)}</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {n.kind === 'collab_invite' && n.refId && (
+                    <button
+                      type="button"
+                      className="vp-btn vp-btn-green-out vp-btn-sm"
+                      onClick={() => { setActiveProjectId(n.refId!); setMainTab('studio'); }}
+                    >
+                      Open Studio
+                    </button>
+                  )}
+                  <span className="dim mono" style={{ fontSize: 11 }}>{formatRelativeTime(n.createdAt)}</span>
+                </div>
               </div>
             ))}
           </div>
@@ -134,7 +146,18 @@ export const InboxView: React.FC = () => {
                         <div className="mono dim" style={{ fontSize: 10 }}>@{m.senderUsername} · {formatRelativeTime(m.createdAt)}</div>
                         {m.body && <div style={{ fontSize: 13 }}>{m.body}</div>}
                         {m.attachmentType && (
-                          <div className="vp-chip pink mono" style={{ marginTop: 4 }}><Music2 size={11} /> {m.attachmentType}: {m.attachmentLabel}</div>
+                          m.attachmentType === 'project' && m.attachmentRefId ? (
+                            <button
+                              type="button"
+                              className="vp-chip pink mono"
+                              style={{ marginTop: 4 }}
+                              onClick={() => { setActiveProjectId(m.attachmentRefId!); setMainTab('studio'); }}
+                            >
+                              <Music2 size={11} /> Open Project: {m.attachmentLabel}
+                            </button>
+                          ) : (
+                            <div className="vp-chip pink mono" style={{ marginTop: 4 }}><Music2 size={11} /> {m.attachmentType}: {m.attachmentLabel}</div>
+                          )
                         )}
                         {mine && <div className="dim" style={{ fontSize: 10, textAlign: 'right', marginTop: 2 }}><CheckCheck size={11} style={{ verticalAlign: 'middle' }} /> Read</div>}
                       </div>

@@ -1,17 +1,19 @@
 import React, { useState } from 'react';
 import {
-  BarChart3, CreditCard, Download, Flag, LogOut, Settings, Share2, Trash2,
+  BarChart3, Camera, CreditCard, Download, ExternalLink, Flag, LogOut, Mic, Play, Settings, Share2, Trash2, Users,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import type { PlanTier } from '../types/models';
+import { getBlob } from '../lib/localDb';
+import { uploadMediaAsset, validateMediaFile } from '../lib/supabase';
+import type { PlanTier, SocialLinks } from '../types/models';
 
 export const ProfileView: React.FC<{ onInstallPwa?: () => void; canInstallPwa?: boolean }> = ({
   onInstallPwa, canInstallPwa,
 }) => {
   const {
-    user, data, viewingProfileId, setViewingProfileId, updateProfile,
+    user, data, viewingProfileId, openProfile, updateProfile,
     toggleFollow, signOut, deleteAccount, submitReport, createBeatListing,
-    setPlanTier, toast, mode,
+    setPlanTier, playSong, setActiveProjectId, setMainTab, toast, mode, realtimeConnected,
   } = useApp();
 
   const [subTab, setSubTab] = useState<'content' | 'dashboard' | 'monetize' | 'settings'>('content');
@@ -20,6 +22,7 @@ export const ProfileView: React.FC<{ onInstallPwa?: () => void; canInstallPwa?: 
   const [reportType, setReportType] = useState<'copyright' | 'song' | 'post' | 'user'>('copyright');
   const [beatTitle, setBeatTitle] = useState('');
   const [beatPrice, setBeatPrice] = useState('25');
+  const [uploadingAsset, setUploadingAsset] = useState(false);
 
   if (!user) return null;
   const profile = (viewingProfileId && data.profiles.find((p) => p.id === viewingProfileId)) || user;
@@ -31,7 +34,9 @@ export const ProfileView: React.FC<{ onInstallPwa?: () => void; canInstallPwa?: 
   const mySongs = data.songs.filter((s) => s.artistId === profile.id);
   const myPosts = data.posts.filter((p) => p.authorId === profile.id);
   const totalPlays = mySongs.reduce((a, s) => a + s.playsCount, 0);
-  const myCollabs = data.projects.filter((p) => p.collaborators.some((c) => c.userId === profile.id && c.status === 'accepted'));
+  const myCollabs = data.projects.filter(
+    (p) => p.ownerId === profile.id || p.collaborators.some((c) => c.userId === profile.id && c.status === 'accepted')
+  );
 
   // Real analytics filtered by Daily / Weekly / Monthly window
   const windowMs = range === 'daily' ? 86400000 : range === 'weekly' ? 7 * 86400000 : 30 * 86400000;
@@ -40,14 +45,44 @@ export const ProfileView: React.FC<{ onInstallPwa?: () => void; canInstallPwa?: 
   const videoViewsInRange = myEvents.filter((e) => e.type === 'video_view').length;
   const totalEngagement = myPosts.reduce((a, p) => a + p.likes.length + p.comments.length + p.reposts.length, 0);
 
+  const handleImageUpload = async (bucket: 'avatars' | 'banners', file?: File) => {
+    if (!file) return;
+    const err = validateMediaFile(file);
+    if (err) { toast(err, 'pink'); return; }
+    setUploadingAsset(true);
+    try {
+      const up = await uploadMediaAsset(bucket, user.id, file, 'jpg');
+      const finalUrl = up.remoteUrl || up.localObjectUrl;
+      updateProfile(bucket === 'avatars' ? { avatarUrl: finalUrl } : { bannerUrl: finalUrl });
+    } finally {
+      setUploadingAsset(false);
+    }
+  };
+
+  const updateSocialLink = (key: keyof SocialLinks, val: string) => {
+    updateProfile({ socialLinks: { ...user.socialLinks, [key]: val.trim() || undefined } });
+  };
+
+  const socialEntries = Object.entries(profile.socialLinks || {}).filter(([, v]) => Boolean(v));
+
   return (
     <div>
       {/* BANNER + HEADER */}
-      <div className="vp-card" style={{ marginBottom: 16, background: 'radial-gradient(circle at 85% 20%, rgba(255,79,163,0.16), transparent 46%), radial-gradient(circle at 12% 85%, rgba(57,255,136,0.14), transparent 44%), var(--surface)' }}>
+      <div
+        className="vp-card vp-banner-bg"
+        style={{
+          marginBottom: 16,
+          backgroundImage: profile.bannerUrl
+            ? `linear-gradient(180deg, rgba(16,16,18,0.52), rgba(16,16,18,0.94)), url(${profile.bannerUrl})`
+            : 'radial-gradient(circle at 85% 20%, rgba(255,79,163,0.16), transparent 46%), radial-gradient(circle at 12% 85%, rgba(57,255,136,0.14), transparent 44%)',
+        }}
+      >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-            <div className="vp-avatar" style={{ width: 68, height: 68 }}>
-              <div className="vp-avatar-inner" style={{ fontSize: 22 }}>{profile.displayName.slice(0, 2).toUpperCase()}</div>
+            <div className="vp-avatar" style={{ width: 72, height: 72 }}>
+              <div className="vp-avatar-inner" style={{ fontSize: 22 }}>
+                {profile.avatarUrl ? <img src={profile.avatarUrl} alt={profile.displayName} /> : profile.displayName.slice(0, 2).toUpperCase()}
+              </div>
             </div>
             <div>
               <h1 className="display" style={{ margin: 0, fontSize: 22 }}>{profile.displayName}</h1>
@@ -63,7 +98,7 @@ export const ProfileView: React.FC<{ onInstallPwa?: () => void; canInstallPwa?: 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {!isMe && (
               <>
-                <button type="button" className="vp-btn vp-btn-ghost vp-btn-sm" onClick={() => setViewingProfileId(null)}>Back to Mine</button>
+                <button type="button" className="vp-btn vp-btn-ghost vp-btn-sm" onClick={() => openProfile(null)}>Back to Mine</button>
                 <button type="button" className={`vp-btn vp-btn-sm ${isFollowing ? 'vp-btn-ghost' : 'vp-btn-green'}`} onClick={() => toggleFollow(profile.id)}>
                   {isFollowing ? 'Following' : 'Follow'}
                 </button>
@@ -77,6 +112,23 @@ export const ProfileView: React.FC<{ onInstallPwa?: () => void; canInstallPwa?: 
 
         {profile.bio && <p style={{ margin: '12px 0 0', color: 'var(--muted)' }}>{profile.bio}</p>}
 
+        {socialEntries.length > 0 && (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 }}>
+            {socialEntries.map(([net, link]) => (
+              <a
+                key={net}
+                href={link!.startsWith('http') ? link : `https://${link}`}
+                target="_blank"
+                rel="noreferrer"
+                className="vp-chip mono"
+                style={{ textDecoration: 'none' }}
+              >
+                <ExternalLink size={10} /> {net}
+              </a>
+            ))}
+          </div>
+        )}
+
         <div className="vp-grid-4" style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)', textAlign: 'center' }}>
           <div><strong className="mono green" style={{ fontSize: 18 }}>{followers}</strong><div className="dim" style={{ fontSize: 11 }}>Followers</div></div>
           <div><strong className="mono" style={{ fontSize: 18 }}>{following}</strong><div className="dim" style={{ fontSize: 11 }}>Following</div></div>
@@ -87,12 +139,12 @@ export const ProfileView: React.FC<{ onInstallPwa?: () => void; canInstallPwa?: 
 
       {/* PROFILE SUB-TABS */}
       <div className="vp-tabs" style={{ marginBottom: 14 }}>
-        <button type="button" className={`vp-tab ${subTab === 'content' ? 'active-green' : ''}`} onClick={() => setSubTab('content')}>Content</button>
+        <button type="button" className={`vp-tab ${subTab === 'content' ? 'active-green' : ''}`} style={{ flex: 1 }} onClick={() => setSubTab('content')}>Content</button>
         {isMe && (
           <>
-            <button type="button" className={`vp-tab ${subTab === 'dashboard' ? 'active-green' : ''}`} onClick={() => setSubTab('dashboard')}><BarChart3 size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} /> Creator Dashboard</button>
-            <button type="button" className={`vp-tab ${subTab === 'monetize' ? 'active-pink' : ''}`} onClick={() => setSubTab('monetize')}><CreditCard size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} /> Monetization</button>
-            <button type="button" className={`vp-tab ${subTab === 'settings' ? 'active-pink' : ''}`} onClick={() => setSubTab('settings')}><Settings size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} /> Settings</button>
+            <button type="button" className={`vp-tab ${subTab === 'dashboard' ? 'active-green' : ''}`} style={{ flex: 1 }} onClick={() => setSubTab('dashboard')}><BarChart3 size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />Stats</button>
+            <button type="button" className={`vp-tab ${subTab === 'monetize' ? 'active-pink' : ''}`} style={{ flex: 1 }} onClick={() => setSubTab('monetize')}><CreditCard size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />Pro</button>
+            <button type="button" className={`vp-tab ${subTab === 'settings' ? 'active-pink' : ''}`} style={{ flex: 1 }} onClick={() => setSubTab('settings')}><Settings size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />Settings</button>
           </>
         )}
       </div>
@@ -102,18 +154,48 @@ export const ProfileView: React.FC<{ onInstallPwa?: () => void; canInstallPwa?: 
           <div className="vp-card">
             <strong style={{ display: 'block', marginBottom: 8 }}>Published Songs ({mySongs.length})</strong>
             {mySongs.length === 0 ? <span className="dim">No published releases yet.</span> : mySongs.map((s) => (
-              <div key={s.id} className="vp-card-tight" style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                <span>{s.title}</span><span className="mono green" style={{ fontSize: 11 }}>{s.playsCount} plays</span>
+              <div key={s.id} className="vp-card-tight" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="vp-btn vp-btn-green"
+                    style={{ width: 28, height: 28, padding: 0, borderRadius: 8 }}
+                    onClick={async () => {
+                      const b = s.audioKey ? await getBlob(s.audioKey) : undefined;
+                      const url = b ? URL.createObjectURL(b) : s.audioUrl;
+                      if (url) playSong(s, url);
+                      else toast('Audio unavailable.', 'pink');
+                    }}
+                    aria-label={`Play ${s.title}`}
+                  >
+                    <Play size={12} fill="currentColor" />
+                  </button>
+                  <span>{s.title}</span>
+                </div>
+                <span className="mono green" style={{ fontSize: 11 }}>{s.playsCount} plays</span>
               </div>
             ))}
           </div>
-          <div className="vp-card">
-            <strong style={{ display: 'block', marginBottom: 8 }}>Collaborations ({myCollabs.length}) · Posts ({myPosts.length})</strong>
-            {myCollabs.length === 0 && myPosts.length === 0 ? <span className="dim">No posts or collaborations yet.</span> : myPosts.slice(0, 4).map((p) => (
-              <div key={p.id} className="vp-card-tight" style={{ marginBottom: 6, fontSize: 12.5 }}>
-                {p.caption || `Media post (${p.kind})`}
-              </div>
-            ))}
+          <div className="vp-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div>
+              <strong style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}><Users size={14} className="pink" /> Studio Sessions &amp; Collabs ({myCollabs.length})</strong>
+              {myCollabs.length === 0 ? <span className="dim" style={{ fontSize: 12.5 }}>No studio sessions yet.</span> : myCollabs.slice(0, 4).map((proj) => (
+                <div key={proj.id} className="vp-card-tight" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, fontSize: 12.5 }}>
+                  <span><strong>{proj.title}</strong> <span className="dim mono">{proj.musicalKey} {proj.musicalScale}</span></span>
+                  <button type="button" className="vp-btn vp-btn-green-out vp-btn-sm" onClick={() => { setActiveProjectId(proj.id); setMainTab('studio'); }}>
+                    <Mic size={12} /> Open
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div>
+              <strong style={{ display: 'block', marginBottom: 8 }}>Recent Posts ({myPosts.length})</strong>
+              {myPosts.length === 0 ? <span className="dim" style={{ fontSize: 12.5 }}>No social posts yet.</span> : myPosts.slice(0, 4).map((p) => (
+                <div key={p.id} className="vp-card-tight" style={{ marginBottom: 6, fontSize: 12.5 }}>
+                  {p.caption || `Media post (${p.kind})`}
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}
@@ -191,14 +273,33 @@ export const ProfileView: React.FC<{ onInstallPwa?: () => void; canInstallPwa?: 
       {subTab === 'settings' && (
         <div className="vp-grid-2">
           <div className="vp-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <strong>Edit Profile &amp; Privacy</strong>
+            <strong>Edit Profile, Media &amp; Privacy</strong>
+            <div className="vp-grid-2" style={{ gap: 8 }}>
+              <label className="vp-btn vp-btn-green-out vp-btn-sm" style={{ cursor: 'pointer' }}>
+                <Camera size={13} /> {uploadingAsset ? 'Uploading…' : 'Upload Avatar'}
+                <input type="file" accept="image/*" hidden onChange={(e) => void handleImageUpload('avatars', e.target.files?.[0])} />
+              </label>
+              <label className="vp-btn vp-btn-pink-out vp-btn-sm" style={{ cursor: 'pointer' }}>
+                <Camera size={13} /> {uploadingAsset ? 'Uploading…' : 'Upload Banner'}
+                <input type="file" accept="image/*" hidden onChange={(e) => void handleImageUpload('banners', e.target.files?.[0])} />
+              </label>
+            </div>
             <label className="vp-label">Display Name<input className="vp-input" defaultValue={user.displayName} onBlur={(e) => updateProfile({ displayName: e.target.value.trim() || user.displayName })} /></label>
             <label className="vp-label">Biography<textarea className="vp-textarea" defaultValue={user.bio} onBlur={(e) => updateProfile({ bio: e.target.value })} /></label>
+
+            <div className="vp-grid-2" style={{ gap: 8 }}>
+              <label className="vp-label">Instagram<input className="vp-input" placeholder="instagram.com/handle" defaultValue={user.socialLinks.instagram || ''} onBlur={(e) => updateSocialLink('instagram', e.target.value)} /></label>
+              <label className="vp-label">YouTube / Spotify<input className="vp-input" placeholder="youtube.com/@handle" defaultValue={user.socialLinks.youtube || ''} onBlur={(e) => updateSocialLink('youtube', e.target.value)} /></label>
+            </div>
+
             <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
               <span>Private Profile</span>
               <input type="checkbox" checked={user.isPrivate} onChange={(e) => updateProfile({ isPrivate: e.target.checked })} />
             </label>
-            <div className="mono dim" style={{ fontSize: 11.5 }}>Backend Mode: <strong className={mode === 'supabase' ? 'green' : 'pink'}>{mode.toUpperCase()}</strong></div>
+            <div className="mono dim" style={{ fontSize: 11.5 }}>
+              Backend: <strong className={mode === 'supabase' ? 'green' : 'pink'}>{mode.toUpperCase()}</strong>
+              {mode === 'supabase' && <> · Realtime: <strong className={realtimeConnected ? 'green' : 'pink'}>{realtimeConnected ? 'LIVE' : 'CONNECTING'}</strong></>}
+            </div>
             {canInstallPwa && (
               <button type="button" className="vp-btn vp-btn-green vp-btn-sm" onClick={onInstallPwa}>
                 <Download size={14} /> Install VocalPlug PWA

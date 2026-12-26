@@ -1,7 +1,13 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { BUILTIN_VOCAL_PRESETS } from '../lib/audioPresets';
-import { hashPassword, uid } from '../lib/localDb';
+import { hashPassword, uid, uuid } from '../lib/localDb';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import {
+  cloudApi,
+  fetchCloudSnapshot,
+  mapProfileRow,
+  subscribeToCloudRealtime,
+} from '../lib/supabaseService';
 import type {
   AccountType,
   AnalyticsEvent,
@@ -14,6 +20,8 @@ import type {
   Message,
   PlanTier,
   Playlist,
+  ProjectComment,
+  ProjectVersion,
   SocialPost,
   Song,
   Story,
@@ -82,14 +90,67 @@ function loadData(): PersistedData {
   }
 }
 
+function makeStarterProject(userId: string, username: string): StudioProject {
+  const now = new Date().toISOString();
+  return {
+    id: uuid(),
+    ownerId: userId,
+    ownerUsername: username,
+    title: 'Untitled Session 01',
+    bpm: 140,
+    musicalKey: 'F',
+    musicalScale: 'minor',
+    autotuneEnabled: true,
+    autotuneStrength: 85,
+    autotuneRetuneMs: 12,
+    formantBias: 0,
+    gateThresholdDb: -46,
+    activePresetId: 'underground-rap',
+    headphoneMode: true,
+    lowLatencyMonitor: false,
+    beatVolume: 0.78,
+    vocalVolume: 0.92,
+    isPublic: false,
+    isOpenVerse: false,
+    tracks: [
+      {
+        id: uuid(),
+        name: 'Lead Vocal',
+        kind: 'vocal',
+        authorId: userId,
+        authorUsername: username,
+        peaks: [],
+        durationSec: 0,
+        volume: 0.95,
+        pan: 0,
+        muted: false,
+        solo: false,
+        armed: true,
+        trimStart: 0,
+        trimEnd: 1,
+        createdAt: now,
+      },
+    ],
+    collaborators: [],
+    comments: [],
+    versions: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 export interface PlayerState {
   song: Song | null;
   url: string | null;
   isPlaying: boolean;
+  currentTime: number;
+  duration: number;
 }
 
 interface AppContextValue {
   mode: 'supabase' | 'local';
+  realtimeConnected: boolean;
+  syncingCloud: boolean;
   user: UserProfile | null;
   data: PersistedData;
   allPresets: VocalPreset[];
@@ -97,6 +158,10 @@ interface AppContextValue {
   setMainTab: (t: MainTab) => void;
   exploreTab: ExploreTab;
   setExploreTab: (t: ExploreTab) => void;
+  exploreQuery: string;
+  setExploreQuery: (q: string) => void;
+  openHashtag: (tag: string) => void;
+  openProfile: (profileId: string | null) => void;
   activeProjectId: string | null;
   setActiveProjectId: (id: string | null) => void;
   viewingProfileId: string | null;
@@ -104,6 +169,7 @@ interface AppContextValue {
   player: PlayerState;
   playSong: (song: Song, url: string) => void;
   togglePlayer: () => void;
+  seekPlayer: (sec: number) => void;
   stopPlayer: () => void;
   toast: (msg: string, tone?: 'green' | 'pink') => void;
   toasts: { id: string; msg: string; tone: 'green' | 'pink' }[];
@@ -120,9 +186,13 @@ interface AppContextValue {
   toggleBlock: (targetId: string) => void;
   upsertProject: (p: StudioProject) => void;
   deleteProject: (id: string) => void;
+  removeTrackFromProject: (projectId: string, trackId: string) => void;
   duplicateProject: (id: string) => StudioProject | null;
+  loadSoundInStudio: (song: Song) => void;
   inviteCollaborator: (projectId: string, username: string, role: 'editor' | 'vocalist' | 'viewer') => string | null;
   respondInvite: (projectId: string, status: 'accepted' | 'declined') => void;
+  addProjectComment: (projectId: string, comment: Omit<ProjectComment, 'id' | 'createdAt'>) => void;
+  addProjectVersion: (projectId: string, version: Omit<ProjectVersion, 'id' | 'createdAt'>) => void;
   publishSong: (song: Omit<Song, 'id' | 'playsCount' | 'likes' | 'reposts' | 'comments' | 'createdAt'>) => Song;
   toggleSongLike: (songId: string) => void;
   toggleSongRepost: (songId: string) => void;
@@ -154,11 +224,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [data, setData] = useState<PersistedData>(() => loadData());
   const [mainTab, setMainTab] = useState<MainTab>('home');
   const [exploreTab, setExploreTab] = useState<ExploreTab>('music');
+  const [exploreQuery, setExploreQuery] = useState('');
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [viewingProfileId, setViewingProfileId] = useState<string | null>(null);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [syncingCloud, setSyncingCloud] = useState(false);
   const [toasts, setToasts] = useState<{ id: string; msg: string; tone: 'green' | 'pink' }[]>([]);
-  const [player, setPlayer] = useState<PlayerState>({ song: null, url: null, isPlaying: false });
-  const audioRef = React.useRef<HTMLAudioElement | null>(null);
+  const [player, setPlayer] = useState<PlayerState>({
+    song: null,
+    url: null,
+    isPlaying: false,
+    currentTime: 0,
+    duration: 0,
+  });
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const sessionEmailRef = useRef<string>('');
 
   useEffect(() => {
     try { localStorage.setItem(STORE_KEY, JSON.stringify(data)); } catch { /* quota */ }
@@ -170,31 +250,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const toast = useCallback((msg: string, tone: 'green' | 'pink' = 'green') => {
     const id = uid('t');
-    setToasts((prev) => [...prev.slice(-1), { id, msg, tone }]);
+    setToasts((prev) => [...prev.slice(-2), { id, msg, tone }]);
     setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== id)), 3200);
   }, []);
 
   const recordEvent = useCallback((ownerId: string, type: AnalyticsEvent['type'], refId?: string) => {
     setData((d) => ({
       ...d,
-      analytics: [...d.analytics, { id: uid('ev'), ownerId, type, refId, createdAt: new Date().toISOString() }],
+      profiles: type === 'profile_view'
+        ? d.profiles.map((p) => (p.id === ownerId ? { ...p, profileViews: p.profileViews + 1 } : p))
+        : d.profiles,
+      analytics: [...d.analytics, { id: uuid(), ownerId, type, refId, createdAt: new Date().toISOString() }],
     }));
+    if (supabase && data.activeSessionUserId) {
+      void cloudApi.recordEvent(data.activeSessionUserId, ownerId, type, refId);
+    }
+  }, [data.activeSessionUserId]);
+
+  const openHashtag = useCallback((tag: string) => {
+    setExploreQuery(tag);
+    setExploreTab('social');
+    setMainTab('explore');
   }, []);
+
+  const openProfile = useCallback((profileId: string | null) => {
+    setViewingProfileId(profileId);
+    setMainTab('profile');
+    if (profileId && user && profileId !== user.id) {
+      recordEvent(profileId, 'profile_view', profileId);
+    }
+  }, [recordEvent, user]);
 
   // Audio player controller (background-friendly HTMLAudioElement)
   const playSong = useCallback((song: Song, url: string) => {
     if (!audioRef.current) {
-      audioRef.current = new Audio();
-      audioRef.current.addEventListener('ended', () => setPlayer((p) => ({ ...p, isPlaying: false })));
+      const el = new Audio();
+      el.addEventListener('ended', () => setPlayer((p) => ({ ...p, isPlaying: false, currentTime: 0 })));
+      el.addEventListener('timeupdate', () => {
+        setPlayer((p) => (p.song ? { ...p, currentTime: el.currentTime, duration: Number.isFinite(el.duration) ? el.duration : p.duration } : p));
+      });
+      el.addEventListener('loadedmetadata', () => {
+        setPlayer((p) => (p.song ? { ...p, duration: Number.isFinite(el.duration) ? el.duration : p.duration } : p));
+      });
+      audioRef.current = el;
     }
     const el = audioRef.current;
     if (el.src !== url) el.src = url;
     el.play().catch(() => {});
-    setPlayer({ song, url, isPlaying: true });
+    setPlayer({ song, url, isPlaying: true, currentTime: 0, duration: song.durationSec || 0 });
     setData((d) => ({
       ...d,
       songs: d.songs.map((s) => (s.id === song.id ? { ...s, playsCount: s.playsCount + 1 } : s)),
-      analytics: [...d.analytics, { id: uid('ev'), ownerId: song.artistId, type: 'stream', refId: song.id, createdAt: new Date().toISOString() }],
+      analytics: [...d.analytics, { id: uuid(), ownerId: song.artistId, type: 'stream', refId: song.id, createdAt: new Date().toISOString() }],
     }));
     if (supabase) void supabase.rpc('increment_song_play', { target_song: song.id });
   }, []);
@@ -211,39 +318,107 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [player.song]);
 
+  const seekPlayer = useCallback((sec: number) => {
+    const el = audioRef.current;
+    if (!el || !player.song) return;
+    el.currentTime = Math.max(0, Math.min(sec, el.duration || player.duration || 0));
+    setPlayer((p) => ({ ...p, currentTime: el.currentTime }));
+  }, [player.song, player.duration]);
+
   const stopPlayer = useCallback(() => {
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
     }
-    setPlayer({ song: null, url: null, isPlaying: false });
+    setPlayer({ song: null, url: null, isPlaying: false, currentTime: 0, duration: 0 });
   }, []);
 
-  // Sync Supabase Auth session if configured
+  // Hydrate full Supabase snapshot + preserve local IndexedDB media keys for instant playback
+  const hydrateCloud = useCallback(async (userId: string, email: string) => {
+    if (!supabase) return;
+    setSyncingCloud(true);
+    try {
+      const snap = await fetchCloudSnapshot(userId, email);
+      if (!snap) return;
+
+      // Ensure authenticated user has at least one studio project in cloud
+      const myProjs = snap.projects.filter((p) => p.ownerId === userId);
+      const myProfile = snap.profiles.find((p) => p.id === userId);
+      if (myProjs.length === 0 && myProfile) {
+        const starter = makeStarterProject(userId, myProfile.username);
+        snap.projects = [starter, ...snap.projects];
+        void cloudApi.upsertProject(starter);
+      }
+
+      setData((prev) => ({
+        ...prev,
+        ...snap,
+        activeSessionUserId: userId,
+      }));
+    } catch (err) {
+      console.warn('[VocalPlug Cloud] Sync error:', err);
+    } finally {
+      setSyncingCloud(false);
+    }
+  }, []);
+
+  // Sync Supabase Auth session & Realtime channel if configured
   useEffect(() => {
     if (!supabase) return;
-    const { data: sub } = supabase.auth.onAuthStateChange(async (_evt, session) => {
-      if (session?.user) {
-        const { data: prof } = await supabase!.from('profiles').select('*').eq('id', session.user.id).maybeSingle();
-        if (prof) {
-          const mapped: UserProfile = {
-            id: prof.id, email: session.user.email ?? '', username: prof.username,
-            displayName: prof.display_name, accountType: prof.account_type, bio: prof.bio ?? '',
-            avatarUrl: prof.avatar_url ?? undefined, bannerUrl: prof.banner_url ?? undefined,
-            socialLinks: prof.social_links ?? {}, isPrivate: Boolean(prof.is_private),
-            planTier: prof.plan_tier ?? 'free', profileViews: prof.profile_views ?? 0,
-            createdAt: prof.created_at,
-          };
-          setData((d) => ({
-            ...d,
-            profiles: [...d.profiles.filter((x) => x.id !== mapped.id), mapped],
-            activeSessionUserId: mapped.id,
-          }));
-        }
+
+    let unsubscribeRealtime: (() => void) | null = null;
+
+    const handleSession = async (sessionUser: { id: string; email?: string } | null) => {
+      if (unsubscribeRealtime) {
+        unsubscribeRealtime();
+        unsubscribeRealtime = null;
       }
+      if (!sessionUser) {
+        setRealtimeConnected(false);
+        setData((d) => ({ ...d, activeSessionUserId: null }));
+        return;
+      }
+
+      const email = sessionUser.email ?? '';
+      sessionEmailRef.current = email;
+
+      // Load own profile first so UI transitions immediately
+      const { data: prof } = await supabase!
+        .from('profiles')
+        .select('*')
+        .eq('id', sessionUser.id)
+        .maybeSingle();
+
+      if (prof) {
+        const mapped = mapProfileRow(prof as Record<string, unknown>, email);
+        setData((d) => ({
+          ...d,
+          profiles: [...d.profiles.filter((x) => x.id !== mapped.id), mapped],
+          activeSessionUserId: mapped.id,
+        }));
+      }
+
+      await hydrateCloud(sessionUser.id, email);
+      unsubscribeRealtime = subscribeToCloudRealtime(
+        sessionUser.id,
+        () => void hydrateCloud(sessionUser.id, sessionEmailRef.current),
+        setRealtimeConnected
+      );
+    };
+
+    void supabase.auth.getSession().then(({ data: res }) => {
+      if (res.session?.user) void handleSession(res.session.user);
     });
-    return () => sub.subscription.unsubscribe();
-  }, []);
+
+    const { data: sub } = supabase.auth.onAuthStateChange((_evt, session) => {
+      void handleSession(session?.user ?? null);
+    });
+
+    return () => {
+      sub.subscription.unsubscribe();
+      if (unsubscribeRealtime) unsubscribeRealtime();
+    };
+  }, [hydrateCloud]);
 
   // ---------- AUTH ----------
   const signUp = async (email: string, password: string, username: string, displayName: string, accountType: AccountType) => {
@@ -257,7 +432,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const { error } = await supabase.auth.signUp({
         email: cleanEmail,
         password,
-        options: { data: { username: cleanUname, display_name: displayName.trim() || cleanUname, account_type: accountType } },
+        options: {
+          data: {
+            username: cleanUname,
+            display_name: displayName.trim() || cleanUname,
+            account_type: accountType,
+          },
+        },
       });
       if (error) return error.message;
       toast('Account created! Check your email if confirmation is enabled.', 'green');
@@ -268,30 +449,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (data.profiles.some((p) => p.username === cleanUname)) return 'That username is already taken.';
 
     const { hash, salt } = await hashPassword(password);
-    const id = uid('usr');
+    const id = uuid();
     const profile: UserProfile = {
       id, email: cleanEmail, username: cleanUname,
       displayName: displayName.trim() || cleanUname,
       accountType, bio: '', socialLinks: {}, isPrivate: false,
       planTier: 'free', profileViews: 0, createdAt: new Date().toISOString(),
     };
-    const starterProj: StudioProject = {
-      id: uid('proj'), ownerId: id, ownerUsername: cleanUname,
-      title: 'Untitled Session 01', bpm: 140, musicalKey: 'F', musicalScale: 'minor',
-      autotuneEnabled: true, autotuneStrength: 85, autotuneRetuneMs: 12,
-      formantBias: 0, gateThresholdDb: -46, activePresetId: 'underground-rap',
-      headphoneMode: true, lowLatencyMonitor: false, beatVolume: 0.78, vocalVolume: 0.92,
-      isPublic: false, isOpenVerse: false,
-      tracks: [
-        {
-          id: uid('trk'), name: 'Lead Vocal', kind: 'vocal', authorId: id, authorUsername: cleanUname,
-          peaks: [], durationSec: 0, volume: 0.95, pan: 0, muted: false, solo: false, armed: true,
-          trimStart: 0, trimEnd: 1, createdAt: new Date().toISOString(),
-        },
-      ],
-      collaborators: [], comments: [], versions: [],
-      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-    };
+    const starterProj = makeStarterProject(id, cleanUname);
 
     setData((d) => ({
       ...d,
@@ -368,78 +533,166 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...d,
       profiles: d.profiles.map((p) => (p.id === user.id ? { ...p, ...patch } : p)),
     }));
-    if (supabase) {
-      void supabase.from('profiles').update({
-        display_name: patch.displayName, bio: patch.bio,
-        account_type: patch.accountType, is_private: patch.isPrivate,
-        social_links: patch.socialLinks,
-      }).eq('id', user.id);
-    }
+    void cloudApi.updateProfile(user.id, patch);
     toast('Profile updated', 'green');
   };
 
   const toggleFollow = (targetId: string) => {
     if (!user || user.id === targetId) return;
+    const exists = data.follows.some(([f, t]) => f === user.id && t === targetId);
     setData((d) => {
-      const exists = d.follows.some(([f, t]) => f === user.id && t === targetId);
       const follows = exists
         ? d.follows.filter(([f, t]) => !(f === user.id && t === targetId))
         : [...d.follows, [user.id, targetId] as [string, string]];
       const notifications = exists ? d.notifications : [
-        { id: uid('n'), userId: targetId, actorUsername: user.username, kind: 'follow' as const, message: `@${user.username} started following you.`, isRead: false, createdAt: new Date().toISOString() },
+        { id: uuid(), userId: targetId, actorUsername: user.username, kind: 'follow' as const, message: `@${user.username} started following you.`, isRead: false, createdAt: new Date().toISOString() },
         ...d.notifications,
       ];
       return { ...d, follows, notifications };
     });
+    void cloudApi.setFollow(user.id, targetId, !exists, user.username);
   };
 
   const toggleBlock = (targetId: string) => {
     if (!user || user.id === targetId) return;
-    setData((d) => {
-      const exists = d.blocks.some(([b, t]) => b === user.id && t === targetId);
-      return {
-        ...d,
-        blocks: exists
-          ? d.blocks.filter(([b, t]) => !(b === user.id && t === targetId))
-          : [...d.blocks, [user.id, targetId] as [string, string]],
-      };
-    });
+    const exists = data.blocks.some(([b, t]) => b === user.id && t === targetId);
+    setData((d) => ({
+      ...d,
+      blocks: exists
+        ? d.blocks.filter(([b, t]) => !(b === user.id && t === targetId))
+        : [...d.blocks, [user.id, targetId] as [string, string]],
+    }));
+    void cloudApi.setBlock(user.id, targetId, !exists);
     toast('Block list updated', 'pink');
   };
 
   // ---------- STUDIO PROJECTS & COLLAB ----------
   const upsertProject = (proj: StudioProject) => {
+    const updated = { ...proj, updatedAt: new Date().toISOString() };
     setData((d) => {
-      const updated = { ...proj, updatedAt: new Date().toISOString() };
       const exists = d.projects.some((p) => p.id === proj.id);
       return {
         ...d,
         projects: exists ? d.projects.map((p) => (p.id === proj.id ? updated : p)) : [updated, ...d.projects],
       };
     });
+    void cloudApi.upsertProject(updated);
+  };
+
+  const removeTrackFromProject = (projectId: string, trackId: string) => {
+    const proj = data.projects.find((p) => p.id === projectId);
+    if (!proj) return;
+    const updated = { ...proj, tracks: proj.tracks.filter((t) => t.id !== trackId), updatedAt: new Date().toISOString() };
+    setData((d) => ({
+      ...d,
+      projects: d.projects.map((p) => (p.id === projectId ? updated : p)),
+    }));
+    void cloudApi.deleteTrack(trackId);
   };
 
   const deleteProject = (id: string) => {
     setData((d) => ({ ...d, projects: d.projects.filter((p) => p.id !== id) }));
     if (activeProjectId === id) setActiveProjectId(null);
+    void cloudApi.deleteProject(id);
     toast('Project deleted', 'pink');
   };
 
   const duplicateProject = (id: string): StudioProject | null => {
     const src = data.projects.find((p) => p.id === id);
     if (!src || !user) return null;
+    const now = new Date().toISOString();
+    const clonedTracks = src.tracks.map((t) => ({ ...t, id: uuid(), authorId: user.id, authorUsername: user.username, createdAt: now }));
     const copy: StudioProject = {
       ...JSON.parse(JSON.stringify(src)),
-      id: uid('proj'),
+      id: uuid(),
       ownerId: user.id,
       ownerUsername: user.username,
       title: `${src.title} (Copy)`,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      tracks: clonedTracks,
+      collaborators: [],
+      comments: [],
+      versions: [],
+      createdAt: now,
+      updatedAt: now,
     };
     setData((d) => ({ ...d, projects: [copy, ...d.projects] }));
+    void cloudApi.upsertProject(copy);
     toast(`Duplicated "${src.title}"`, 'green');
     return copy;
+  };
+
+  const loadSoundInStudio = (song: Song) => {
+    if (!user) return;
+    const now = new Date().toISOString();
+    const [keyPart, scalePart] = (song.musicalKey || 'F minor').split(' ');
+    const remixProj: StudioProject = {
+      id: uuid(),
+      ownerId: user.id,
+      ownerUsername: user.username,
+      title: `${song.title} (Remix)`,
+      bpm: song.bpm || 140,
+      musicalKey: keyPart || 'F',
+      musicalScale: scalePart === 'major' ? 'major' : 'minor',
+      autotuneEnabled: true,
+      autotuneStrength: 85,
+      autotuneRetuneMs: 12,
+      formantBias: 0,
+      gateThresholdDb: -46,
+      activePresetId: 'underground-rap',
+      headphoneMode: true,
+      lowLatencyMonitor: false,
+      beatVolume: 0.78,
+      vocalVolume: 0.94,
+      isPublic: false,
+      isOpenVerse: song.isOpenVerse,
+      tracks: [
+        {
+          id: uuid(),
+          name: `${song.title} (Sound)`,
+          kind: 'beat',
+          authorId: user.id,
+          authorUsername: song.artistUsername,
+          mediaKey: song.audioKey,
+          remoteUrl: song.audioUrl,
+          peaks: [],
+          durationSec: song.durationSec,
+          volume: 0.85,
+          pan: 0,
+          muted: false,
+          solo: false,
+          armed: false,
+          trimStart: 0,
+          trimEnd: 1,
+          createdAt: now,
+        },
+        {
+          id: uuid(),
+          name: 'Open Verse Vocal',
+          kind: 'vocal',
+          authorId: user.id,
+          authorUsername: user.username,
+          peaks: [],
+          durationSec: 0,
+          volume: 0.95,
+          pan: 0,
+          muted: false,
+          solo: false,
+          armed: true,
+          trimStart: 0,
+          trimEnd: 1,
+          createdAt: now,
+        },
+      ],
+      collaborators: [],
+      comments: [],
+      versions: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    upsertProject(remixProj);
+    setActiveProjectId(remixProj.id);
+    setMainTab('studio');
+    toast(`Loaded "${song.title}" into new Studio session!`, 'pink');
   };
 
   const inviteCollaborator = (projectId: string, username: string, role: 'editor' | 'vocalist' | 'viewer'): string | null => {
@@ -452,7 +705,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (proj.collaborators.some((c) => c.userId === target.id)) return `@${target.username} is already on this project.`;
 
     const collab = {
-      id: uid('col'), userId: target.id, username: target.username,
+      id: uuid(), userId: target.id, username: target.username,
       displayName: target.displayName, role, status: 'pending' as const,
       invitedBy: user.id, createdAt: new Date().toISOString(),
     };
@@ -460,10 +713,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...d,
       projects: d.projects.map((p) => (p.id === projectId ? { ...p, collaborators: [...p.collaborators, collab] } : p)),
       notifications: [
-        { id: uid('n'), userId: target.id, actorUsername: user.username, kind: 'collab_invite', message: `@${user.username} invited you as ${role} on "${proj.title}".`, refId: projectId, isRead: false, createdAt: new Date().toISOString() },
+        { id: uuid(), userId: target.id, actorUsername: user.username, kind: 'collab_invite', message: `@${user.username} invited you as ${role} on "${proj.title}".`, refId: projectId, isRead: false, createdAt: new Date().toISOString() },
         ...d.notifications,
       ],
     }));
+    void cloudApi.inviteCollaborator(collab, projectId, proj.title, user.username);
     toast(`Invited @${target.username} as ${role}`, 'green');
     return null;
   };
@@ -478,142 +732,187 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : p
       ),
     }));
+    void cloudApi.respondInvite(projectId, user.id, status);
     toast(`Collaboration invite ${status}`, status === 'accepted' ? 'green' : 'pink');
+  };
+
+  const addProjectComment = (projectId: string, input: Omit<ProjectComment, 'id' | 'createdAt'>) => {
+    const comment: ProjectComment = { ...input, id: uuid(), createdAt: new Date().toISOString() };
+    setData((d) => ({
+      ...d,
+      projects: d.projects.map((p) => (p.id === projectId ? { ...p, comments: [comment, ...p.comments] } : p)),
+    }));
+    void cloudApi.addProjectComment(projectId, comment);
+  };
+
+  const addProjectVersion = (projectId: string, input: Omit<ProjectVersion, 'id' | 'createdAt'>) => {
+    if (!user) return;
+    const version: ProjectVersion = { ...input, id: uuid(), createdAt: new Date().toISOString() };
+    setData((d) => ({
+      ...d,
+      projects: d.projects.map((p) => (p.id === projectId ? { ...p, versions: [version, ...p.versions] } : p)),
+    }));
+    void cloudApi.addProjectVersion(projectId, user.id, version);
   };
 
   // ---------- SONGS & PLAYLISTS ----------
   const publishSong = (input: Omit<Song, 'id' | 'playsCount' | 'likes' | 'reposts' | 'comments' | 'createdAt'>): Song => {
-    const song: Song = { ...input, id: uid('song'), playsCount: 0, likes: [], reposts: [], comments: [], createdAt: new Date().toISOString() };
+    const song: Song = { ...input, id: uuid(), playsCount: 0, likes: [], reposts: [], comments: [], createdAt: new Date().toISOString() };
     setData((d) => ({ ...d, songs: [song, ...d.songs] }));
+    void cloudApi.publishSong(song);
     toast(`Published "${song.title}"!`, 'green');
     return song;
   };
 
   const toggleSongLike = (songId: string) => {
     if (!user) return;
+    const target = data.songs.find((s) => s.id === songId);
+    const liked = Boolean(target?.likes.includes(user.id));
     setData((d) => ({
       ...d,
       songs: d.songs.map((s) => {
         if (s.id !== songId) return s;
-        const liked = s.likes.includes(user.id);
         return { ...s, likes: liked ? s.likes.filter((x) => x !== user.id) : [...s.likes, user.id] };
       }),
     }));
+    void cloudApi.setSongLike(songId, user.id, !liked);
   };
 
   const toggleSongRepost = (songId: string) => {
     if (!user) return;
+    const target = data.songs.find((s) => s.id === songId);
+    const rep = Boolean(target?.reposts.includes(user.id));
     setData((d) => ({
       ...d,
       songs: d.songs.map((s) => {
         if (s.id !== songId) return s;
-        const rep = s.reposts.includes(user.id);
         return { ...s, reposts: rep ? s.reposts.filter((x) => x !== user.id) : [...s.reposts, user.id] };
       }),
     }));
+    void cloudApi.setSongRepost(songId, user.id, !rep);
   };
 
   const addSongComment = (songId: string, body: string) => {
     if (!user || !body.trim()) return;
+    const cid = uuid();
+    const clean = body.trim();
     setData((d) => ({
       ...d,
       songs: d.songs.map((s) =>
         s.id === songId
-          ? { ...s, comments: [...s.comments, { id: uid('sc'), authorId: user.id, authorUsername: user.username, body: body.trim(), createdAt: new Date().toISOString() }] }
+          ? { ...s, comments: [...s.comments, { id: cid, authorId: user.id, authorUsername: user.username, body: clean, createdAt: new Date().toISOString() }] }
           : s
       ),
     }));
+    void cloudApi.addSongComment(songId, cid, user.id, clean);
   };
 
   const createPlaylist = (title: string): Playlist => {
-    const pl: Playlist = { id: uid('pl'), ownerId: user!.id, title: title.trim() || 'Untitled Playlist', songIds: [], isPublic: true, createdAt: new Date().toISOString() };
+    const pl: Playlist = { id: uuid(), ownerId: user!.id, title: title.trim() || 'Untitled Playlist', songIds: [], isPublic: true, createdAt: new Date().toISOString() };
     setData((d) => ({ ...d, playlists: [pl, ...d.playlists] }));
+    void cloudApi.createPlaylist(pl);
     toast(`Created playlist "${pl.title}"`, 'green');
     return pl;
   };
 
   const toggleSongInPlaylist = (playlistId: string, songId: string) => {
+    const pl = data.playlists.find((x) => x.id === playlistId);
+    const has = Boolean(pl?.songIds.includes(songId));
     setData((d) => ({
       ...d,
-      playlists: d.playlists.map((pl) => {
-        if (pl.id !== playlistId) return pl;
-        const has = pl.songIds.includes(songId);
-        return { ...pl, songIds: has ? pl.songIds.filter((x) => x !== songId) : [...pl.songIds, songId] };
+      playlists: d.playlists.map((item) => {
+        if (item.id !== playlistId) return item;
+        return { ...item, songIds: has ? item.songIds.filter((x) => x !== songId) : [...item.songIds, songId] };
       }),
     }));
+    void cloudApi.setPlaylistItem(playlistId, songId, !has);
   };
 
   // ---------- SOCIAL POSTS & 24H STORIES ----------
   const createPost = (input: Omit<SocialPost, 'id' | 'viewsCount' | 'likes' | 'reposts' | 'savedBy' | 'comments' | 'createdAt'>): SocialPost => {
     const post: SocialPost = {
-      ...input, id: uid('post'), viewsCount: 0, likes: [], reposts: [], savedBy: [], comments: [],
+      ...input, id: uuid(), viewsCount: 0, likes: [], reposts: [], savedBy: [], comments: [],
       createdAt: new Date().toISOString(),
     };
     setData((d) => ({ ...d, posts: [post, ...d.posts] }));
+    void cloudApi.createPost(post);
     toast('Post published!', 'pink');
     return post;
   };
 
   const togglePostLike = (postId: string) => {
     if (!user) return;
+    const target = data.posts.find((p) => p.id === postId);
+    const liked = Boolean(target?.likes.includes(user.id));
     setData((d) => ({
       ...d,
       posts: d.posts.map((p) => {
         if (p.id !== postId) return p;
-        const liked = p.likes.includes(user.id);
         return { ...p, likes: liked ? p.likes.filter((x) => x !== user.id) : [...p.likes, user.id] };
       }),
     }));
+    void cloudApi.setPostLike(postId, user.id, !liked);
   };
 
   const togglePostRepost = (postId: string) => {
     if (!user) return;
+    const target = data.posts.find((p) => p.id === postId);
+    const has = Boolean(target?.reposts.includes(user.id));
     setData((d) => ({
       ...d,
       posts: d.posts.map((p) => {
         if (p.id !== postId) return p;
-        const has = p.reposts.includes(user.id);
         return { ...p, reposts: has ? p.reposts.filter((x) => x !== user.id) : [...p.reposts, user.id] };
       }),
     }));
+    void cloudApi.setPostRepost(postId, user.id, !has);
   };
 
   const togglePostSave = (postId: string) => {
     if (!user) return;
+    const target = data.posts.find((p) => p.id === postId);
+    const has = Boolean(target?.savedBy.includes(user.id));
     setData((d) => ({
       ...d,
       posts: d.posts.map((p) => {
         if (p.id !== postId) return p;
-        const has = p.savedBy.includes(user.id);
         return { ...p, savedBy: has ? p.savedBy.filter((x) => x !== user.id) : [...p.savedBy, user.id] };
       }),
     }));
+    void cloudApi.setPostSave(postId, user.id, !has);
   };
 
   const togglePostPin = (postId: string) => {
+    const target = data.posts.find((p) => p.id === postId);
+    const nextPin = !target?.isPinned;
     setData((d) => ({
       ...d,
-      posts: d.posts.map((p) => (p.id === postId ? { ...p, isPinned: !p.isPinned } : p)),
+      posts: d.posts.map((p) => (p.id === postId ? { ...p, isPinned: nextPin } : p)),
     }));
+    void cloudApi.setPostPin(postId, nextPin);
   };
 
   const addPostComment = (postId: string, body: string) => {
     if (!user || !body.trim()) return;
+    const cid = uuid();
+    const clean = body.trim();
     setData((d) => ({
       ...d,
       posts: d.posts.map((p) =>
         p.id === postId
-          ? { ...p, comments: [...p.comments, { id: uid('pc'), authorId: user.id, authorUsername: user.username, body: body.trim(), createdAt: new Date().toISOString() }] }
+          ? { ...p, comments: [...p.comments, { id: cid, authorId: user.id, authorUsername: user.username, body: clean, createdAt: new Date().toISOString() }] }
           : p
       ),
     }));
+    void cloudApi.addPostComment(postId, cid, user.id, clean);
   };
 
   const createStory = (input: Omit<Story, 'id' | 'createdAt' | 'expiresAt'>) => {
     const now = new Date();
     const exp = new Date(now.getTime() + 24 * 3600 * 1000);
-    const story: Story = { ...input, id: uid('st'), createdAt: now.toISOString(), expiresAt: exp.toISOString() };
+    const story: Story = { ...input, id: uuid(), createdAt: now.toISOString(), expiresAt: exp.toISOString() };
     setData((d) => ({ ...d, stories: [story, ...d.stories] }));
+    void cloudApi.createStory(story);
     toast('Story posted (expires in 24h)', 'pink');
   };
 
@@ -636,24 +935,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     const isRequestFor = memberIds.filter((id) => id !== user.id && !data.follows.some(([f, t]) => f === id && t === user.id));
     const convo: Conversation = {
-      id: uid('cnv'), isGroup, title: title?.trim() || undefined,
+      id: uuid(), isGroup, title: title?.trim() || undefined,
       memberIds, isRequestFor, readBy: { [user.id]: new Date().toISOString() },
       createdAt: new Date().toISOString(),
     };
     setData((d) => ({ ...d, conversations: [convo, ...d.conversations] }));
+    void cloudApi.createConversation(convo, user.id);
     return convo;
   };
 
   const sendMessage = (convoId: string, body: string, attachment?: Partial<Pick<Message, 'attachmentType' | 'attachmentUrl' | 'attachmentRefId' | 'attachmentLabel'>>) => {
     if (!user || (!body.trim() && !attachment?.attachmentType)) return;
     const msg: Message = {
-      id: uid('msg'), conversationId: convoId, senderId: user.id, senderUsername: user.username,
+      id: uuid(), conversationId: convoId, senderId: user.id, senderUsername: user.username,
       body: body.trim(), ...attachment, createdAt: new Date().toISOString(),
     };
+    const convo = data.conversations.find((c) => c.id === convoId);
+    const recipientIds = (convo?.memberIds ?? []).filter((id) => id !== user.id);
     setData((d) => {
-      const convo = d.conversations.find((c) => c.id === convoId);
-      const newNotifs = (convo?.memberIds ?? []).filter((id) => id !== user.id).map((id) => ({
-        id: uid('n'), userId: id, actorUsername: user.username, kind: 'message' as const,
+      const newNotifs = recipientIds.map((id) => ({
+        id: uuid(), userId: id, actorUsername: user.username, kind: 'message' as const,
         message: `@${user.username}: ${body.trim().slice(0, 48) || `Sent a ${attachment?.attachmentType}`}`,
         refId: convoId, isRead: false, createdAt: new Date().toISOString(),
       }));
@@ -664,6 +965,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifications: [...newNotifs, ...d.notifications],
       };
     });
+    void cloudApi.sendMessage(msg, recipientIds);
   };
 
   const markConvoRead = (convoId: string) => {
@@ -676,6 +978,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : c
       ),
     }));
+    void cloudApi.markConvoRead(convoId, user.id);
   };
 
   const markNotificationsRead = () => {
@@ -684,20 +987,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...d,
       notifications: d.notifications.map((n) => (n.userId === user.id ? { ...n, isRead: true } : n)),
     }));
+    void cloudApi.markNotificationsRead(user.id);
   };
 
   // ---------- MARKETPLACE, MODERATION, PRESETS & PLANS ----------
   const createBeatListing = (beat: Omit<BeatListing, 'id' | 'createdAt'>) => {
-    setData((d) => ({ ...d, beatListings: [{ ...beat, id: uid('bl'), createdAt: new Date().toISOString() }, ...d.beatListings] }));
+    const item: BeatListing = { ...beat, id: uuid(), createdAt: new Date().toISOString() };
+    setData((d) => ({ ...d, beatListings: [item, ...d.beatListings] }));
+    void cloudApi.createBeatListing(item);
     toast(`Listed beat "${beat.title}" on marketplace`, 'green');
   };
 
   const submitReport = (targetType: ContentReport['targetType'], targetId: string, reason: string) => {
     if (!user || !reason.trim()) return;
-    setData((d) => ({
-      ...d,
-      reports: [{ id: uid('rep'), reporterId: user.id, targetType, targetId, reason: reason.trim(), status: 'open', createdAt: new Date().toISOString() }, ...d.reports],
-    }));
+    const report: ContentReport = { id: uuid(), reporterId: user.id, targetType, targetId, reason: reason.trim(), status: 'open', createdAt: new Date().toISOString() };
+    setData((d) => ({ ...d, reports: [report, ...d.reports] }));
+    void cloudApi.submitReport(report);
     toast('Report submitted for moderation review.', 'pink');
   };
 
@@ -712,22 +1017,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...d,
       profiles: d.profiles.map((p) => (p.id === user.id ? { ...p, planTier: tier } : p)),
     }));
+    void cloudApi.updateProfile(user.id, { planTier: tier });
     toast(`Plan switched to ${tier.toUpperCase()}`, 'green');
   };
 
   return (
     <AppContext.Provider
       value={{
-        mode, user, data,
+        mode, realtimeConnected, syncingCloud, user, data,
         allPresets: [...data.customPresets, ...BUILTIN_VOCAL_PRESETS],
         mainTab, setMainTab, exploreTab, setExploreTab,
+        exploreQuery, setExploreQuery, openHashtag, openProfile,
         activeProjectId, setActiveProjectId,
         viewingProfileId, setViewingProfileId,
-        player, playSong, togglePlayer, stopPlayer,
+        player, playSong, togglePlayer, seekPlayer, stopPlayer,
         toast, toasts,
         signUp, signIn, signInOAuth, resetPassword, signOut, deleteAccount,
         updateProfile, toggleFollow, toggleBlock,
-        upsertProject, deleteProject, duplicateProject, inviteCollaborator, respondInvite,
+        upsertProject, deleteProject, removeTrackFromProject, duplicateProject, loadSoundInStudio,
+        inviteCollaborator, respondInvite, addProjectComment, addProjectVersion,
         publishSong, toggleSongLike, toggleSongRepost, addSongComment, createPlaylist, toggleSongInPlaylist,
         createPost, togglePostLike, togglePostRepost, togglePostSave, togglePostPin, addPostComment, createStory,
         startConversation, sendMessage, markConvoRead, markNotificationsRead,

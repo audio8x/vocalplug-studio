@@ -1,5 +1,6 @@
 import { Mp3Encoder } from '@breezystack/lamejs';
 import { MUSICAL_KEYS, SCALE_INTERVALS } from './audioPresets';
+import pitchShiftWorkletSource from './pitchShiftWorklet.js?raw';
 import type { ScaleMode, StudioProject, StudioTrack, VocalPreset } from '../types/models';
 
 const KS_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
@@ -281,6 +282,130 @@ export function encodeMp3Blob(buffer: AudioBuffer, kbps = 192): Blob {
   return new Blob(chunks as BlobPart[], { type: 'audio/mpeg' });
 }
 
+/**
+ * Generates a real stereo 4-bar 808 trap beat loop buffer matched to the
+ * project's BPM and musical key/scale (kick, 808 sub bass, snare/clap,
+ * 16th-note hi-hats, and atmospheric minor/major pad chord).
+ */
+export function synthesizeBeatLoop(
+  bpm: number,
+  musicalKey: string,
+  scale: ScaleMode,
+  sampleRate = 44100
+): { channels: [Float32Array, Float32Array]; durationSec: number; wavBlob: Blob; peaks: number[] } {
+  const safeBpm = Math.max(70, Math.min(200, bpm || 140));
+  const beatSec = 60 / safeBpm;
+  const totalBeats = 16; // 4 bars in 4/4
+  const durationSec = totalBeats * beatSec;
+  const totalSamples = Math.floor(durationSec * sampleRate);
+  const left = new Float32Array(totalSamples);
+  const right = new Float32Array(totalSamples);
+
+  const rootIdx = Math.max(0, MUSICAL_KEYS.indexOf(musicalKey as (typeof MUSICAL_KEYS)[number]));
+  const rootMidi = 36 + rootIdx; // C2..B2 range for 808 sub
+  const intervals = SCALE_INTERVALS[scale];
+  const midiToHz = (m: number) => 440 * Math.pow(2, (m - 69) / 12);
+  const bassNotes = [rootMidi, rootMidi, rootMidi + intervals[5] - 12, rootMidi + intervals[4] - 12];
+  const chordMidis = [rootMidi + 24, rootMidi + 24 + intervals[2], rootMidi + 24 + intervals[4]];
+
+  // Subtle deterministic PRNG for hi-hat & snare noise
+  let seed = 1337 + rootIdx * 97 + safeBpm;
+  const noise = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return (seed / 0xffffffff) * 2 - 1;
+  };
+
+  // Pad chord bed
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sampleRate;
+    const barPos = (t / (beatSec * 4)) % 1;
+    const env = Math.sin(Math.PI * barPos) * 0.11;
+    let padL = 0;
+    let padR = 0;
+    for (let c = 0; c < chordMidis.length; c++) {
+      const hz = midiToHz(chordMidis[c]);
+      padL += Math.sin(2 * Math.PI * hz * t) * env;
+      padR += Math.sin(2 * Math.PI * (hz * 1.003) * t + 0.6) * env;
+    }
+    left[i] += padL * 0.45;
+    right[i] += padR * 0.45;
+  }
+
+  // Trigger 808 kicks + sub bass on trap pattern (beats 0, 1.5, 2.5, 4, 6.5, 8, 9.5, 10.5, 12, 14.5)
+  const kickBeats = [0, 1.5, 2.5, 4, 6.5, 8, 9.5, 10.5, 12, 14.5];
+  kickBeats.forEach((b) => {
+    const start = Math.floor(b * beatSec * sampleRate);
+    const barIdx = Math.floor(b / 4) % bassNotes.length;
+    const subHz = midiToHz(bassNotes[barIdx]);
+    const len = Math.floor(Math.min(0.55 * sampleRate, totalSamples - start));
+    let phase = 0;
+    for (let i = 0; i < len; i++) {
+      const t = i / sampleRate;
+      const pitchEnv = 1 + 2.8 * Math.exp(-t * 36);
+      phase += (2 * Math.PI * subHz * pitchEnv) / sampleRate;
+      const amp = Math.exp(-t * 5.2) * 0.56;
+      const s = Math.tanh(Math.sin(phase) * 1.5) * amp;
+      left[start + i] += s;
+      right[start + i] += s;
+    }
+  });
+
+  // Snares / claps on beats 2, 6, 10, 14 (half-time trap backbeat)
+  [2, 6, 10, 14].forEach((b) => {
+    const start = Math.floor(b * beatSec * sampleRate);
+    const len = Math.floor(Math.min(0.22 * sampleRate, totalSamples - start));
+    for (let i = 0; i < len; i++) {
+      const t = i / sampleRate;
+      const env = Math.exp(-t * 22);
+      const tone = Math.sin(2 * Math.PI * 190 * t) * Math.exp(-t * 35) * 0.25;
+      const n = noise() * env * 0.34;
+      left[start + i] += n + tone;
+      right[start + i] += n * 0.92 + tone;
+    }
+  });
+
+  // Crisp 8th + trap roll hi-hats
+  for (let step = 0; step < totalBeats * 2; step++) {
+    const start = Math.floor((step * 0.5) * beatSec * sampleRate);
+    const len = Math.floor(Math.min(0.055 * sampleRate, totalSamples - start));
+    const accent = step % 2 === 0 ? 0.16 : 0.09;
+    let prev = 0;
+    for (let i = 0; i < len; i++) {
+      const t = i / sampleRate;
+      const raw = noise();
+      const hp = raw - prev * 0.88;
+      prev = raw;
+      const hat = hp * Math.exp(-t * 68) * accent;
+      left[start + i] += hat * (step % 2 === 0 ? 0.85 : 1.1);
+      right[start + i] += hat * (step % 2 === 0 ? 1.1 : 0.85);
+    }
+  }
+
+  // Soft-clip master & compute 160 peaks
+  for (let i = 0; i < totalSamples; i++) {
+    left[i] = Math.tanh(left[i]);
+    right[i] = Math.tanh(right[i]);
+  }
+  const buckets = 160;
+  const blockSize = Math.max(1, Math.floor(totalSamples / buckets));
+  const peaks: number[] = [];
+  let maxP = 0.001;
+  for (let i = 0; i < buckets; i++) {
+    let p = 0;
+    const s0 = i * blockSize;
+    const s1 = Math.min(totalSamples, s0 + blockSize);
+    for (let j = s0; j < s1; j += Math.max(1, Math.floor((s1 - s0) / 32))) {
+      const v = Math.abs(left[j]);
+      if (v > p) p = v;
+    }
+    peaks.push(p);
+    if (p > maxP) maxP = p;
+  }
+  const normPeaks = peaks.map((v) => Number((v / maxP).toFixed(3)));
+  const wavBlob = encodeWavBlob([left, right], sampleRate, 16);
+  return { channels: [left, right], durationSec, wavBlob, peaks: normPeaks };
+}
+
 export class StudioAudioEngine {
   public ctx: AudioContext | null = null;
   public workletReady = false;
@@ -319,11 +444,17 @@ export class StudioAudioEngine {
       this.masterBus.connect(this.ctx.destination);
       this.reverbBuffer = generateReverbImpulse(this.ctx);
       if (this.ctx.audioWorklet) {
+        let blobUrl: string | null = null;
         try {
-          await this.ctx.audioWorklet.addModule('/worklets/pitch-shift-processor.js');
+          blobUrl = URL.createObjectURL(
+            new Blob([pitchShiftWorkletSource], { type: 'application/javascript' })
+          );
+          await this.ctx.audioWorklet.addModule(blobUrl);
           this.workletReady = true;
         } catch {
           this.workletReady = false;
+        } finally {
+          if (blobUrl) URL.revokeObjectURL(blobUrl);
         }
       }
     }
@@ -595,11 +726,18 @@ export class StudioAudioEngine {
     }
 
     this.recChunks = [];
-    this.mediaRecorder = new MediaRecorder(this.mediaStream);
+    const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/aac'];
+    const supportedMime =
+      typeof MediaRecorder.isTypeSupported === 'function'
+        ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t))
+        : undefined;
+    this.mediaRecorder = supportedMime
+      ? new MediaRecorder(this.mediaStream, { mimeType: supportedMime })
+      : new MediaRecorder(this.mediaStream);
     this.mediaRecorder.ondataavailable = (ev) => {
       if (ev.data.size > 0) this.recChunks.push(ev.data);
     };
-    this.mediaRecorder.start(100);
+    this.mediaRecorder.start(250);
     this.isRecording = true;
     await this.playProject(project, preset, this.pauseOffset);
   }
@@ -617,7 +755,7 @@ export class StudioAudioEngine {
         this.mediaStream?.getTracks().forEach((t) => t.stop());
         this.mediaStream = null;
         try {
-          const blob = new Blob(this.recChunks, { type: mr.mimeType || 'audio/webm' });
+          const blob = new Blob(this.recChunks, { type: mr.mimeType || 'audio/mp4' });
           const buffer = await this.decodeBlob(blob);
           resolve({ blob, buffer, peaks: computeWaveformPeaks(buffer, 160) });
         } catch (err) {
